@@ -378,27 +378,98 @@ def _cue_value(match) -> str:
     return (match.group(1) if match.group(1) is not None else match.group(2) or "").strip()
 
 
-def parse_cue(cue_path: Path) -> list:
+# Keywords every real CUE sheet contains, used to tell a correct decoding from
+# one that merely did not raise.
+_CUE_KEYWORDS = (b"TRACK", b"INDEX", b"FILE", b"TITLE", b"PERFORMER")
+
+
+def _score_decoding(text: str) -> int:
+    """How much does this decoded text look like an actual CUE sheet?"""
+    if "\x00" in text:
+        return -1          # almost certainly a UTF-16 file read as 8-bit
+    upper = text.upper()
+    return sum(upper.count(kw.decode()) for kw in _CUE_KEYWORDS)
+
+
+def decode_cue_bytes(raw: bytes) -> tuple:
+    """Decode CUE bytes to text. Returns (text, encoding_name) or (None, "").
+
+    Picking the first encoding that does not raise is not good enough:
+
+      * UTF-16LE without a BOM is mostly NUL bytes, and NUL is valid UTF-8, so
+        "utf-8" succeeds and yields text full of NULs that matches no rule.
+        The sheet then looks empty rather than mis-decoded.
+      * Conversely, 8-bit text of even length can decode as UTF-16 into CJK
+        nonsense without raising.
+
+    So: honour an explicit BOM, then fall back to scoring each candidate on
+    whether the result actually contains CUE keywords.
     """
-    Parse a CUE sheet. Returns a list of track dicts:
-      {track_num, title, performer, album, album_artist, date, genre,
-       start_seconds, file_name, track_total}
-    Returns an empty list on parse failure.
+    import codecs
+    # UTF-32 BOMs must be tested before UTF-16 — they share their first two bytes.
+    for bom, enc in ((codecs.BOM_UTF8, "utf-8-sig"),
+                     (codecs.BOM_UTF32_LE, "utf-32"), (codecs.BOM_UTF32_BE, "utf-32"),
+                     (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16")):
+        if raw.startswith(bom):
+            try:
+                return raw.decode(enc), enc
+            except (UnicodeDecodeError, LookupError):
+                break
+
+    candidates = ["utf-8", "cp1252", "latin-1"]
+    # A BOM-less UTF-16 file is dominated by NUL bytes; try those orderings too.
+    if raw.count(b"\x00") > len(raw) // 4:
+        candidates = ["utf-16-le", "utf-16-be"] + candidates
+
+    best, best_score, best_enc = None, 0, ""
+    fallback, fallback_enc = None, ""
+    for enc in candidates:
+        try:
+            text = raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+        if fallback is None:
+            fallback, fallback_enc = text, enc
+        score = _score_decoding(text)
+        if score > best_score:
+            best, best_score, best_enc = text, score, enc
+        if best_score and enc == "utf-8":
+            break            # valid UTF-8 that looks like a cue: done
+    if best is not None:
+        return best, best_enc
+    # Nothing looked like a CUE sheet. Still hand back a readable decoding so
+    # the caller can report "this is not a cue" rather than "cannot decode".
+    return (fallback, fallback_enc) if fallback is not None else (None, "")
+
+
+def parse_cue(cue_path: Path) -> list:
+    """Parse a CUE sheet, returning a list of track dicts (empty on failure).
+
+    See parse_cue_detailed for the reason a sheet was rejected.
+    """
+    return parse_cue_detailed(cue_path)[0]
+
+
+def parse_cue_detailed(cue_path: Path) -> tuple:
+    """
+    Parse a CUE sheet. Returns (tracks, reason).
+
+    Each track is {track_num, title, performer, album, album_artist, date,
+    genre, start_seconds, file_name, track_total}. On failure the list is empty
+    and `reason` says what was wrong, so the log can be specific instead of
+    just calling the sheet "unusable".
     """
     try:
         raw = cue_path.read_bytes()
-    except OSError:
-        return []
+    except OSError as e:
+        return [], f"cannot be read ({e.strerror or e})"
 
-    text = None
-    for enc in ("utf-8-sig", "utf-8", "utf-16", "cp1252", "latin-1"):
-        try:
-            text = raw.decode(enc)
-            break
-        except (UnicodeDecodeError, LookupError):
-            continue
+    if not raw.strip():
+        return [], "file is empty"
+
+    text, encoding = decode_cue_bytes(raw)
     if text is None:
-        return []
+        return [], "text could not be decoded in any supported encoding"
 
     tracks = []
     current = None
@@ -497,23 +568,32 @@ def parse_cue(cue_path: Path) -> list:
         t["genre"] = t["genre"] or album_genre
         cleaned.append(t)
 
+    if not cleaned:
+        if not tracks:
+            return [], (f"no TRACK entries found (decoded as {encoding or 'unknown'}) "
+                        f"— is this really a CUE sheet?")
+        return [], (f"{len(tracks)} TRACK entries but none had a usable "
+                    f"INDEX timestamp")
+
     # A CUE that indexes several different FILEs is a per-track cue, not a disc
     # image; splitting one monolithic FLAC by those offsets would be wrong.
     distinct_files = {t["file_name"] for t in cleaned if t["file_name"]}
     if len(distinct_files) > 1:
-        return []
+        return [], (f"indexes {len(distinct_files)} separate audio files, so it is a "
+                    f"per-track cue rather than a single disc image")
 
     # Offsets must increase; a malformed sheet that goes backwards would yield a
     # negative duration, which ffmpeg rejects after writing a 0-byte file.
     cleaned.sort(key=lambda t: (t["start_seconds"], t["track_num"]))
     for a, b in zip(cleaned, cleaned[1:]):
         if b["start_seconds"] <= a["start_seconds"]:
-            return []
+            return [], (f"tracks {a['track_num']:02d} and {b['track_num']:02d} both start "
+                        f"at {b['start_seconds']:.2f}s — offsets must increase")
 
     total = len(cleaned)
     for t in cleaned:
         t["track_total"] = total
-    return cleaned
+    return cleaned, ""
 
 
 # =============================================================================
@@ -827,11 +907,11 @@ def plan_jobs(items: list, dest_root: Path) -> tuple:
 
         tracks = []
         if item.get("is_disc_image") and item.get("cue_path"):
-            tracks = parse_cue(item["cue_path"])
+            tracks, reason = parse_cue_detailed(item["cue_path"])
             if not tracks:
                 warnings.append(
-                    f"{item['cue_path'].name}: unusable CUE sheet — "
-                    f"converting {src.name} as a single file."
+                    f"{item['cue_path'].name}: {reason} — "
+                    f"converting {src.name} as a single file instead."
                 )
 
         if tracks:

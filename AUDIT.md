@@ -459,11 +459,86 @@ present and ignored.
 
 ---
 
+## 8. Regression found in the field after the first pass
+
+### 8.1 ✅ I broke CUE sheets that the original code handled
+
+Three albums stopped splitting and were converted as single files:
+
+```
+Diana Krall - From This Moment On.cue: unusable CUE sheet
+Diana Krall - Live in Paris.cue: unusable CUE sheet
+Keith Jarrett … - Tokyo '96.cue: unusable CUE sheet
+```
+
+This was **my regression, not a pre-existing bug**. The original decode chain
+was `utf-8-sig → utf-8 → latin-1`. In section 5 I extended it to
+`utf-8-sig → utf-8 → utf-16 → cp1252 → latin-1`, intending to support UTF-16
+sheets. Inserting `utf-16` ahead of the 8-bit encodings was the mistake.
+
+All three files are Windows-1252 with CRLF endings, and all three have an
+**even byte length**. `bytes.decode("utf-16")` does not raise on arbitrary
+even-length data — it produces CJK nonsense:
+
+```
+old chain picked: utf-16  -> 0 'TRACK' hits
+    first line: '䕒⁍䕇剎⁅慊空…'
+new chain picked: cp1252  -> 11 'TRACK' hits
+    first line: 'REM GENRE Jazz'
+```
+
+The parser then matched no rules, returned an empty track list, and the sheet
+was reported as unusable. Verified that the original code decoded all three as
+latin-1 and found their tracks.
+
+The same class of bug ran the other way: UTF-16LE **without** a BOM is mostly
+NUL bytes, and NUL is valid UTF-8, so `utf-8` succeeded and produced text full
+of NULs that matched nothing.
+
+**Fixed.** `decode_cue_bytes` now honours an explicit BOM first (UTF-32 tested
+before UTF-16, since they share their opening bytes), detects BOM-less UTF-16
+by NUL density, and otherwise *scores* each candidate on whether the decoded
+text actually contains CUE keywords rather than trusting the first one that
+does not raise. All seven common encodings now round-trip.
+
+The lesson generalises: "the decode did not raise" is not evidence the decode
+was correct. Guarded by `TestCueEncodings`, which builds an even-length cp1252
+sheet, asserts that decoding it as UTF-16 succeeds, and requires the parser to
+read it correctly anyway.
+
+### 8.2 ✅ "unusable CUE sheet" was not a diagnosis
+
+The warning named no cause, so three different failures were indistinguishable
+and I could not tell from the log what had gone wrong. `parse_cue_detailed` now
+returns a reason with every rejection:
+
+| Situation | Reported as |
+|---|---|
+| Empty file | `file is empty` |
+| Not a cue sheet | `no TRACK entries found (decoded as utf-8) — is this really a CUE sheet?` |
+| Tracks but no offsets | `11 TRACK entries but none had a usable INDEX timestamp` |
+| One FILE per track | `indexes 2 separate audio files, so it is a per-track cue rather than a single disc image` |
+| Bad offsets | `tracks 04 and 05 both start at 120.00s — offsets must increase` |
+
+### 8.3 Verified against the real album
+
+`Tokyo '96` now splits into 10 tracks with correct durations, `track/total`,
+album, artist and date, curly apostrophes intact (confirming the cp1252 reading),
+and cover art from the folder JPEG on every track.
+
+**What this says about the original audit:** every fix in sections 1–7 was
+verified against synthetic fixtures — generated sine tones and CUE sheets I
+wrote myself, all UTF-8. That caught the logic bugs but could not catch an
+encoding assumption, because I generated the very inputs the assumption was
+about. Real files from a real library found it in one run.
+
+---
+
 ## Verification summary
 
 ```
 $ python3 -m unittest discover -s tests
-Ran 69 tests in 4.2s
+Ran 81 tests in 4.3s
 OK (skipped=1)          # skip = webp cover test, no libwebp in this ffmpeg build
 ```
 
@@ -475,3 +550,5 @@ OK (skipped=1)          # skip = webp cover test, no libwebp in this ffmpeg buil
 | Cancel mid-batch | 4 ffmpeg processes → 0 in 0.5 s, worker exits in 0.01 s, no partial files |
 | CUE split, 3 tracks | correct album/artist/title/`track/total`, correct durations, cover on every track |
 | CUE offsets past end of source | reported as a mismatch, no file written |
+| Real cp1252/CRLF sheets (3 albums) | all parse; `Tokyo '96` splits to 10 correct tracks with art |
+| CUE sheet encodings | utf-8, utf-8-sig, cp1252, utf-16, utf-16-le/be, utf-32 all round-trip |

@@ -374,5 +374,123 @@ class TestDropParsing(unittest.TestCase):
         self.assertEqual(parsed, ["/Music/My Album/a.flac", "/Music/b.flac"])
 
 
+class TestCueEncodings(unittest.TestCase):
+    """A CUE sheet must survive whatever encoding the ripper happened to use.
+
+    Regression guard for a real failure: three albums stopped splitting because
+    an even-length Windows-1252 sheet decoded *successfully* as UTF-16 into CJK
+    nonsense, so the parser saw no TRACK lines and called the sheet unusable.
+    Picking the first encoding that does not raise is not enough.
+    """
+
+    SHEET = (
+        'REM GENRE Jazz\r\n'
+        'REM DATE 2006\r\n'
+        'PERFORMER "Diana Krall"\r\n'
+        'TITLE "From This Moment On"\r\n'
+        'FILE "Don’t Explain.flac" WAVE\r\n'
+        '  TRACK 01 AUDIO\r\n'
+        '    TITLE "Isn’t This a Lovely Day"\r\n'
+        '    INDEX 00 00:00:00\r\n'
+        '    INDEX 01 00:00:33\r\n'
+        '  TRACK 02 AUDIO\r\n'
+        '    TITLE "Exactly Like You"\r\n'
+        '    INDEX 01 04:35:20\r\n'
+    )
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+
+    def _parse(self, data: bytes):
+        p = self.dir / "album.cue"
+        p.write_bytes(data)
+        return app.parse_cue_detailed(p)
+
+    def test_even_length_cp1252_is_not_mistaken_for_utf16(self):
+        data = self.SHEET.encode("cp1252")
+        if len(data) % 2:
+            data += b"\n"            # force the even length that triggers it
+        self.assertEqual(len(data) % 2, 0)
+        # The bug: this decode succeeds and yields garbage.
+        data.decode("utf-16")
+        tracks, reason = self._parse(data)
+        self.assertEqual(len(tracks), 2, f"cp1252 sheet rejected: {reason}")
+        self.assertEqual(tracks[0]["album"], "From This Moment On")
+
+    def test_all_common_encodings_round_trip(self):
+        for enc in ("utf-8", "utf-8-sig", "cp1252",
+                    "utf-16", "utf-16-le", "utf-16-be", "utf-32"):
+            with self.subTest(encoding=enc):
+                tracks, reason = self._parse(self.SHEET.encode(enc))
+                self.assertEqual(len(tracks), 2, f"{enc} rejected: {reason}")
+                self.assertEqual(tracks[1]["title"], "Exactly Like You")
+
+    def test_bomless_utf16le_is_not_read_as_utf8(self):
+        # UTF-16LE is mostly NUL bytes, and NUL is valid UTF-8, so a naive
+        # chain decodes it without raising into text that matches no rule.
+        data = self.SHEET.encode("utf-16-le")
+        data.decode("utf-8")          # succeeds, and is useless
+        tracks, _ = self._parse(data)
+        self.assertEqual(len(tracks), 2)
+
+    def test_crlf_line_endings(self):
+        tracks, reason = self._parse(self.SHEET.encode("utf-8"))
+        self.assertEqual(len(tracks), 2, reason)
+
+    def test_index_00_before_index_01_uses_index_01(self):
+        tracks, _ = self._parse(self.SHEET.encode("utf-8"))
+        self.assertAlmostEqual(tracks[0]["start_seconds"], 33 / 75.0)
+
+    def test_scoring_prefers_the_decoding_that_looks_like_a_cue(self):
+        text, enc = app.decode_cue_bytes(self.SHEET.encode("cp1252"))
+        self.assertEqual(enc, "cp1252")
+        self.assertIn("TRACK 01 AUDIO", text)
+
+
+class TestCueRejectionReasons(unittest.TestCase):
+    """Rejections must say why; "unusable CUE sheet" is not a diagnosis."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+
+    def _reason(self, data: bytes) -> str:
+        p = self.dir / "x.cue"
+        p.write_bytes(data)
+        tracks, reason = app.parse_cue_detailed(p)
+        self.assertEqual(tracks, [])
+        return reason
+
+    def test_empty_file(self):
+        self.assertIn("empty", self._reason(b"   \n"))
+
+    def test_not_a_cue_sheet(self):
+        self.assertIn("no TRACK entries", self._reason(b"hello\nworld\n"))
+
+    def test_no_timestamps(self):
+        self.assertIn("INDEX", self._reason(
+            b'TITLE "X"\nFILE "a.flac" WAVE\n TRACK 01 AUDIO\n  TITLE "T"\n'))
+
+    def test_per_track_cue(self):
+        reason = self._reason(
+            b'FILE "01.flac" WAVE\n TRACK 01 AUDIO\n  INDEX 01 00:00:00\n'
+            b'FILE "02.flac" WAVE\n TRACK 02 AUDIO\n  INDEX 01 00:00:00\n')
+        self.assertIn("per-track cue", reason)
+
+    def test_duplicate_offsets_name_the_tracks(self):
+        reason = self._reason(
+            b'FILE "a.flac" WAVE\n TRACK 01 AUDIO\n  INDEX 01 02:00:00\n'
+            b' TRACK 02 AUDIO\n  INDEX 01 02:00:00\n')
+        self.assertIn("01", reason)
+        self.assertIn("02", reason)
+
+    def test_missing_file_reports_why(self):
+        _tracks, reason = app.parse_cue_detailed(self.dir / "nope.cue")
+        self.assertTrue(reason)
+
+
 if __name__ == "__main__":
     unittest.main()
