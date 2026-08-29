@@ -338,22 +338,23 @@ class ProbeCache:
             return self._cache.setdefault(key, info)
 
 
-AAC_SAMPLE_RATES = frozenset(
-    (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000)
-)
-
-
 def compute_target_rate(source_rate: Optional[int]) -> int:
-    """Pick the output sample rate based on the source rate family.
+    """Pick the output sample rate from the source rate.
 
-    High-resolution material is brought down to the nearest CD/DVD family rate.
-    Rates at or below 48 kHz that AAC supports natively are passed through
-    untouched — resampling 32 kHz up to 44.1 kHz only wastes bitrate.
+        44 100 Hz                 -> 44 100
+        48 000 Hz                 -> 48 000
+        multiple of 44 100        -> 44 100   (88.2 / 176.4 / 352.8 fold down)
+        multiple of 48 000        -> 48 000   (96 / 192 / 384 fold down)
+        anything else, or unknown -> 44 100
+
+    High-resolution material is folded down to its own family's base rate. AAC
+    is lossy, its psychoacoustic model discards ultrasonic content anyway, and
+    playback support above 48 kHz is patchy — aac_at cannot even initialise
+    there. Rates outside both families are normalised to 44.1 kHz, which does
+    mean an unusual low rate such as 32 kHz is resampled upward.
     """
     if not source_rate or source_rate <= 0:
         return 44100
-    if source_rate <= 48000 and source_rate in AAC_SAMPLE_RATES:
-        return source_rate
     if source_rate % 44100 == 0:
         return 44100
     if source_rate % 48000 == 0:
@@ -915,7 +916,10 @@ def plan_jobs(items: list, dest_root: Path) -> tuple:
                 )
 
         if tracks:
-            disc_dir = out_dir / _sanitize_filename(src.stem)
+            # Tracks land directly in the mirrored album folder. They used to go
+            # into a subfolder named after the disc image, which buried them one
+            # level deeper than every other file in the library.
+            disc_dir = out_dir
             for i, track in enumerate(tracks):
                 title = track["title"] or f"Track {track['track_num']:02d}"
                 out_name = _sanitize_filename(

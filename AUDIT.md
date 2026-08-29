@@ -534,11 +534,72 @@ about. Real files from a real library found it in one run.
 
 ---
 
+## 9. Follow-up changes requested after field use
+
+### 9.1 ✅ CUE tracks were buried one level too deep
+
+Split tracks went to `<dest>/<mirrored album>/<disc image stem>/NN - Title.m4a`.
+A folder of individual FLACs lands in `<dest>/<mirrored album>/`, so disc images
+sat one level deeper than everything else. Tracks now write directly into the
+mirrored album folder. Verified on two real albums.
+
+### 9.2 ✅ Sample-rate policy restated
+
+Section 4.2 changed the policy to pass low rates through untouched. The rule is
+now family-based folding, with nothing above 48 kHz:
+
+| Source | Output |
+|---|---|
+| 44 100 | 44 100 |
+| 48 000 | 48 000 |
+| multiple of 44 100 (88.2 / 176.4 / 352.8) | 44 100 |
+| multiple of 48 000 (96 / 192 / 384) | 48 000 |
+| anything else, or unknown | 44 100 |
+
+An unusual low rate such as 32 kHz is resampled *up* to 44.1 kHz under this
+rule. `test_output_never_exceeds_48k` guards the ceiling.
+
+### 9.3 ⚠️ Bit depth cannot be expressed in AAC
+
+A request to make output bit depth follow the source (16→16, 24→24) cannot be
+satisfied by this converter, and the reason is the codec rather than the
+implementation. AAC stores quantized frequency coefficients, not PCM samples;
+there is no bit depth in the bitstream. The encoders confirm it:
+
+```
+$ ffmpeg -h encoder=aac_at      | grep 'sample formats'
+   Supported sample formats: s16 u8
+$ ffmpeg -h encoder=libfdk_aac  | grep 'sample formats'
+   Supported sample formats: s16
+$ ffmpeg -h encoder=alac        | grep 'sample formats'
+   Supported sample formats: s32p s16p
+```
+
+ALAC is the only `.m4a` codec that carries depth, and a 24/96 ALAC with cover
+art was verified as producing `alac,s32p,96000,24`. Adopting it would make the
+output lossless and roughly FLAC-sized. Not done: the target library is AAC.
+
+### 9.4 Measured while investigating: aac_at fails above 48 kHz
+
+Worth recording even though the rate policy now avoids it. `aac_at` cannot be
+initialised above 48 kHz:
+
+```
+$ ffmpeg -i s24_96.flac -c:a aac_at -q:a 2 -ar 96000 out.m4a
+[aac_at] AudioToolbox init error: 1718449215     (rc=171)
+```
+
+`libfdk_aac` and the native `aac` encoder both handle 88 200 and 96 000
+correctly. If the rate ceiling is ever raised, macOS will need a per-file
+encoder fallback.
+
+---
+
 ## Verification summary
 
 ```
 $ python3 -m unittest discover -s tests
-Ran 81 tests in 4.3s
+Ran 86 tests in 5.0s
 OK (skipped=1)          # skip = webp cover test, no libwebp in this ffmpeg build
 ```
 
@@ -552,3 +613,5 @@ OK (skipped=1)          # skip = webp cover test, no libwebp in this ffmpeg buil
 | CUE offsets past end of source | reported as a mismatch, no file written |
 | Real cp1252/CRLF sheets (3 albums) | all parse; `Tokyo '96` splits to 10 correct tracks with art |
 | CUE sheet encodings | utf-8, utf-8-sig, cp1252, utf-16, utf-16-le/be, utf-32 all round-trip |
+| CUE output location | 21 tracks from 2 real albums, all directly in the album folder |
+| Rate folding | 96k source -> 48k output, 176.4k -> 44.1k, 44.1k -> 44.1k |

@@ -251,13 +251,29 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(done["skipped"], 1)
         self.assertEqual(done["successes"], 0)
 
-    def test_high_resolution_source_is_downsampled(self):
-        make_flac(self.src / "hires.flac", seconds=3, rate=96000)
-        done, _ = run_batch([self._item(self.src / "hires.flac")], self.out)
-        self.assertEqual(done["successes"], 1, done["failures"])
-        info = probe(next(self.out.rglob("*.m4a")))
-        audio = next(s for s in info["streams"] if s["codec_type"] == "audio")
-        self.assertEqual(audio["sample_rate"], "48000")
+    def test_high_resolution_rates_fold_to_their_family_base(self):
+        for name, rate, expected in (("hi48.flac", 96000, "48000"),
+                                     ("hi44.flac", 176400, "44100"),
+                                     ("cd.flac", 44100, "44100")):
+            with self.subTest(source_rate=rate):
+                out = self.out / str(rate)
+                out.mkdir(parents=True, exist_ok=True)
+                make_flac(self.src / name, seconds=3, rate=rate)
+                done, _ = run_batch([self._item(self.src / name)], out)
+                self.assertEqual(done["successes"], 1, done["failures"])
+                info = probe(next(out.rglob("*.m4a")))
+                audio = next(s for s in info["streams"]
+                             if s["codec_type"] == "audio")
+                self.assertEqual(audio["sample_rate"], expected)
+
+    def test_cue_tracks_are_not_buried_in_a_subfolder(self):
+        flac = self._make_disc()
+        run_batch([self._item(flac)], self.out)
+        outs = sorted(self.out.rglob("*.m4a"))
+        self.assertEqual(len(outs), 3)
+        for o in outs:
+            self.assertEqual(o.parent, self.out,
+                             f"{o.name} was written into a subfolder")
 
     def test_directory_structure_is_mirrored(self):
         for name in ("Rock/AlbumA/1.flac", "Rock/AlbumB/2.flac", "Jazz/AlbumC/3.flac"):

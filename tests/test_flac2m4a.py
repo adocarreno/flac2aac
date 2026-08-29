@@ -109,24 +109,47 @@ class TestCueParser(unittest.TestCase):
 
 
 class TestSampleRate(unittest.TestCase):
-    def test_high_resolution_families(self):
-        self.assertEqual(app.compute_target_rate(88200), 44100)
-        self.assertEqual(app.compute_target_rate(176400), 44100)
-        self.assertEqual(app.compute_target_rate(96000), 48000)
-        self.assertEqual(app.compute_target_rate(192000), 48000)
+    """Output rate follows the source family, folded down to its base rate:
+
+        44.1k -> 44.1k, 48k -> 48k,
+        any multiple of 44.1k -> 44.1k,
+        any multiple of 48k   -> 48k,
+        anything else         -> 44.1k
+    """
 
     def test_base_rates_pass_through(self):
         self.assertEqual(app.compute_target_rate(44100), 44100)
         self.assertEqual(app.compute_target_rate(48000), 48000)
 
-    def test_low_rates_are_not_upsampled(self):
-        self.assertEqual(app.compute_target_rate(32000), 32000)
-        self.assertEqual(app.compute_target_rate(22050), 22050)
+    def test_44k1_family_folds_to_44k1(self):
+        for rate in (88200, 176400, 352800):
+            with self.subTest(rate=rate):
+                self.assertEqual(app.compute_target_rate(rate), 44100)
+
+    def test_48k_family_folds_to_48k(self):
+        for rate in (96000, 192000, 384000):
+            with self.subTest(rate=rate):
+                self.assertEqual(app.compute_target_rate(rate), 48000)
+
+    def test_44k1_family_is_checked_first(self):
+        # 96000 is not a multiple of 44100, so it must not land on 44.1k.
+        self.assertEqual(app.compute_target_rate(96000), 48000)
+
+    def test_atypical_rates_normalise_to_44k1(self):
+        for rate in (32000, 22050, 64000, 37000, 8000):
+            with self.subTest(rate=rate):
+                self.assertEqual(app.compute_target_rate(rate), 44100)
+
+    def test_output_never_exceeds_48k(self):
+        # aac_at cannot initialise above 48 kHz, so nothing may ask it to.
+        for rate in (44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000):
+            with self.subTest(rate=rate):
+                self.assertLessEqual(app.compute_target_rate(rate), 48000)
 
     def test_unknown_falls_back(self):
         self.assertEqual(app.compute_target_rate(None), 44100)
         self.assertEqual(app.compute_target_rate(0), 44100)
-        self.assertEqual(app.compute_target_rate(37000), 44100)
+        self.assertEqual(app.compute_target_rate(-1), 44100)
 
 
 class TestFilenames(unittest.TestCase):
@@ -168,6 +191,21 @@ class TestPathPlanning(unittest.TestCase):
         out, flat = app.mirror_path(Path("/m/a/1.flac"), None, Path("/out"))
         self.assertEqual(out, Path("/out"))
         self.assertTrue(flat)
+
+    def test_cue_tracks_land_in_the_album_folder_not_a_subfolder(self):
+        import unittest.mock
+        items = [{"iid": "q1", "path": Path("/m/Artist/Album/disc.flac"),
+                  "cue_path": Path("/m/Artist/Album/disc.cue"), "is_disc_image": True},
+                 {"iid": "q2", "path": Path("/m/Artist/Other/x.flac"),
+                  "cue_path": None, "is_disc_image": False}]
+        fake = [{"track_num": 1, "title": "One", "performer": "P", "album": "A",
+                 "album_artist": "P", "date": "", "genre": "", "start_seconds": 0.0,
+                 "file_name": "disc.flac", "track_total": 1}]
+        with unittest.mock.patch.object(app, "parse_cue_detailed",
+                                        return_value=(fake, "")):
+            jobs, _sizes, _warn = app.plan_jobs(items, Path("/out"))
+        track = next(j for j in jobs if j.is_track)
+        self.assertEqual(track.output, Path("/out/Album/01 - One.m4a"))
 
     def test_dedupe_output(self):
         taken = set()

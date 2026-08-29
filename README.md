@@ -118,14 +118,33 @@ The output sample rate is chosen per file from the source FLAC's rate (probed wi
 
 | Source rate | Output rate | Examples |
 |-------------|-------------|----------|
-| A rate AAC supports natively, at or below 48 kHz | **unchanged** | 32 000, 44 100, 48 000 |
-| Multiple of **44 100 Hz** above 48 kHz | **44.1 kHz** | 88 200, 176 400, 352 800 |
-| Multiple of **48 000 Hz** above 48 kHz | **48 kHz** | 96 000, 192 000 |
-| Anything else (or probe failed) | **44.1 kHz** *(default)* | 37 000, unknown |
+| **44 100 Hz** | **44.1 kHz** | 44 100 |
+| **48 000 Hz** | **48 kHz** | 48 000 |
+| Any multiple of **44 100 Hz** | **44.1 kHz** | 88 200, 176 400, 352 800 |
+| Any multiple of **48 000 Hz** | **48 kHz** | 96 000, 192 000, 384 000 |
+| Anything else (or probe failed) | **44.1 kHz** *(default)* | 32 000, 22 050, unknown |
 
-Rates at or below 48 kHz are passed through untouched: resampling a 32 kHz
-source up to 44.1 kHz only spends bitrate reconstructing content that was never
-there.
+High-resolution material is folded down to its own family's base rate rather
+than kept at 88.2/96 kHz. AAC is lossy and its psychoacoustic model discards
+ultrasonic content regardless, playback support above 48 kHz is patchy, and
+`aac_at` cannot be initialised there at all. Output therefore never exceeds
+48 kHz.
+
+Rates outside both families are normalised to 44.1 kHz, so an unusual low rate
+such as 32 kHz is resampled upward.
+
+### Bit depth
+
+The output has none to set. AAC is a perceptual codec: the bitstream stores
+quantized frequency coefficients, not PCM samples, so there is no 16-bit or
+24-bit AAC. The encoders reflect this — `aac_at` accepts `s16`/`u8` and
+`libfdk_aac` accepts `s16` only, and ffmpeg converts on the way in. A 24-bit
+FLAC therefore yields the same AAC stream whether or not its extra bits are
+preserved up to the encoder.
+
+If you need bit depth carried through to an `.m4a`, the codec for that is ALAC
+(Apple Lossless), which stores 16- or 24-bit PCM losslessly. That is a different
+tool from this one: the files land near FLAC size rather than AAC size.
 
 Each source file is probed exactly once, with a single `ffprobe` call that
 returns the sample rate, the duration and whether the file carries embedded
@@ -185,7 +204,7 @@ directory — `album.cue` or `album.flac.cue`, matched case-insensitively — it
 3. Calls ffmpeg once per track, using `-ss` (start) and `-t` (duration) to extract only that segment — no temporary file is written.
 4. Applies per-track metadata (title, `track/total`, artist, album artist, album, date, genre).
 5. Names output files as `{track_number:02d} - {title}.m4a`, sanitizing characters invalid in filenames, Windows reserved names (`CON`, `COM1`, …), and over-long names.
-6. Places all tracks in a subfolder named after the source FLAC file, within the mirrored output path.
+6. Writes all tracks directly into the mirrored album folder — the same place a folder of individual FLACs would land, not a subfolder named after the disc image.
 
 Tracks are converted in parallel like any other queue item, and the queue row
 shows aggregate progress (`Converting (7/12)`).
