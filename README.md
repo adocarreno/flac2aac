@@ -1,6 +1,6 @@
 # flac2m4a
 
-A cross-platform desktop GUI application that converts FLAC audio files to M4A/AAC format, with CUE sheet splitting, a live conversion queue, drag-and-drop input, sample-rate–aware output, and GPU-accelerated decode support.
+A cross-platform desktop GUI application that converts FLAC audio files to M4A/AAC format, with CUE sheet splitting, cover-art embedding, a live conversion queue, drag-and-drop input, sample-rate–aware output, and parallel encoding.
 
 ---
 
@@ -73,9 +73,13 @@ pip install tkinterdnd2
 3. **Drag and drop** *(requires `tkinterdnd2`)* — drop FLAC files or whole folders onto the window or onto the queue list. Folders are scanned recursively for `.flac` files.
 4. **Conversion queue** — every queued file appears as a row showing its name, type (`FLAC` or `Disc image + CUE`), and live status (`Queued` → `Converting…` → `Done` / `Failed` / `Cancelled`). Disc images show per-track progress, e.g. `Converting (3/12)`.
 5. **Remove Selected** / **Delete** key — drops the selected rows from the queue. **Clear** wipes the entire queue. Both are disabled while a batch is running.
-6. **Choose Output Folder** — select where converted files will be written. The app mirrors the source directory structure under this root.
-7. **Convert** — starts the conversion queue. A progress bar and live log show status; the queue rows update in place.
-8. **Cancel** — terminates the current ffmpeg process and stops the queue. Files already converted are kept.
+6. **Options row** — choose where cover art comes from, how many encoders run in parallel, and whether to skip files that have already been converted.
+7. **Choose Output Folder** — select where converted files will be written. The app mirrors the source directory structure under this root.
+8. **Convert** — starts the conversion queue. A progress bar and live log show status; the queue rows update in place.
+9. **Cancel** — stops every running ffmpeg process and abandons the rest of the queue. Files already converted are kept; partially written files are deleted. During a folder scan, Cancel stops the scan.
+10. **Save Log…** — writes the complete run log to a file. The on-screen log is capped at 4 000 lines for responsiveness, but the saved file contains everything.
+
+Adding a folder (by button or by drag-and-drop) walks it on a background thread, so the window stays responsive and the scan can be cancelled — important when pointing the app at a large library on a slow or networked disk.
 
 ### Output folder structure
 
@@ -85,17 +89,48 @@ If files come from multiple unrelated filesystem roots (no common ancestor), the
 
 ---
 
+## Large queues and parallelism
+
+Conversion runs a pool of ffmpeg processes rather than one at a time. The
+**Parallel encoders** control sets the pool size; the default is one less than
+the number of CPU cores, capped at 8. Encoding a single AAC stream is largely
+single-threaded, so throughput scales close to linearly with the pool size until
+the disk becomes the bottleneck.
+
+Everything that scales with queue size is linear: the output tree is planned in
+one pass before any encoding starts, GUI updates are batched and rate-limited,
+and the message channel between the worker and the window is bounded so a fast
+pool applies backpressure instead of growing an unbounded backlog.
+
+A reference run on an M-series Mac: **1 200 four-second files planned in 10 ms
+and converted in 23 s** with 8 parallel encoders — 52 files per second — with a
+worst-case UI frame time of 0.4 ms.
+
+If two queued files would produce the same output path — for example
+`Song?.flac` and `Song*.flac`, which both sanitize to `Song_.m4a` — the second is
+written as `Song_ (2).m4a` rather than silently overwriting the first.
+
+---
+
 ## Output sample rate
 
 The output sample rate is chosen per file from the source FLAC's rate (probed with `ffprobe`):
 
 | Source rate | Output rate | Examples |
 |-------------|-------------|----------|
-| Multiple of **44 100 Hz** | **44.1 kHz** | 44 100, 88 200, 176 400, 352 800 |
-| Multiple of **48 000 Hz** | **48 kHz** | 48 000, 96 000, 192 000 |
-| Anything else (or probe failed) | **44.1 kHz** *(default)* | 32 000, 22 050, unknown |
+| A rate AAC supports natively, at or below 48 kHz | **unchanged** | 32 000, 44 100, 48 000 |
+| Multiple of **44 100 Hz** above 48 kHz | **44.1 kHz** | 88 200, 176 400, 352 800 |
+| Multiple of **48 000 Hz** above 48 kHz | **48 kHz** | 96 000, 192 000 |
+| Anything else (or probe failed) | **44.1 kHz** *(default)* | 37 000, unknown |
 
-The encoder always runs in its highest-quality variable-bitrate mode (`-vbr 5` for `libfdk_aac`, `-q:a 2` for `aac_at` and the native `aac` fallback). `ffprobe` ships with `ffmpeg`, so no extra install is needed.
+Rates at or below 48 kHz are passed through untouched: resampling a 32 kHz
+source up to 44.1 kHz only spends bitrate reconstructing content that was never
+there.
+
+Each source file is probed exactly once, with a single `ffprobe` call that
+returns the sample rate, the duration and whether the file carries embedded
+cover art. `ffprobe` ships with `ffmpeg`, so no extra install is needed; if it is
+missing the app warns and falls back to 44.1 kHz output.
 
 ---
 
@@ -107,7 +142,11 @@ The Fraunhofer FDK AAC encoder is widely regarded as the highest-quality open-so
 
 ### aac_at — macOS AudioToolbox (hardware-assisted)
 
-On macOS, the `aac_at` encoder (Apple's AudioToolbox) is preferred when available. It is hardware-assisted on Apple Silicon and produces output quality comparable to libfdk_aac at the same bitrate. The app uses `-q:a 2` (high constant-quality mode) with a 20 kHz cutoff. The sample rate is selected per file as described above.
+On macOS, the `aac_at` encoder (Apple's AudioToolbox) is preferred when available. It is hardware-assisted on Apple Silicon and produces output quality comparable to libfdk_aac at the same bitrate. The app uses `-q:a 2`.
+
+**Note on the `aac_at` quality scale.** Unlike every other ffmpeg encoder, `aac_at`'s `-q:a` runs from 0 to 14 with *lower* meaning *better* — libavcodec maps it to AudioToolbox as `127 - q * 9`. `-q:a 2` therefore means 109/127, not "quality 2". Measured on dense material it lands around 150 kbps, essentially the same as `libfdk_aac -vbr 5` (149 kbps); `-q:a 0` would be the true maximum at about 191 kbps. The `-cutoff` option is accepted but ignored by this encoder, so it is no longer passed.
+
+`aac_at` only accepts `s16`/`u8` input, so 24-bit FLAC sources are converted down to 16 bits by ffmpeg before encoding. This is inaudible after lossy encoding but worth knowing if you are comparing encoders.
 
 ### aac (native ffmpeg fallback, CPU)
 
@@ -117,19 +156,20 @@ The encoder status label in the top-right corner of the header bar shows which e
 
 ---
 
-## GPU acceleration
+## A note on "GPU acceleration"
 
-At startup the app probes for hardware decode support in this order:
+Earlier versions probed for CUDA and VAAPI at startup and reported "GPU decode"
+in the status bar. That was not real, and the probe has been removed:
 
-| Platform | Method | Effect |
-|----------|--------|--------|
-| macOS | AudioToolbox (`aac_at`) | Hardware-assisted AAC encoding |
-| Windows / Linux (NVIDIA) | CUDA (`-hwaccel cuda`) | GPU-accelerated FLAC decode; CPU AAC encode |
-| Linux (AMD) | VAAPI (`-hwaccel vaapi`) | GPU-accelerated FLAC decode; CPU AAC encode |
+- ffmpeg's `-hwaccel` flag selects a **video** decoder. There is no hardware path for FLAC decoding or AAC encoding through it, so the flag did nothing in an audio-only pipeline.
+- The probe itself did not test anything. `ffmpeg -hwaccel cuda -f lavfi -i anullsrc … -c:a aac -f null -` exits 0 on a machine with no NVIDIA GPU at all, because the accelerator is only initialised when a video stream actually needs it. A deliberately invalid accelerator name also exits 0. The probe therefore reported CUDA on essentially any Windows or Linux machine.
+- It cost up to 16 seconds of startup time, during which the window had not been created yet.
 
-Hardware probes that fail are logged as `[INFO]` only — they are never surfaced as warnings to the user. If no GPU acceleration is available the app falls back to fully CPU-based conversion.
-
-The summary panel at the end of each batch shows which hardware acceleration method (if any) was active.
+Real acceleration still applies where it exists: on macOS, `aac_at` encodes
+through AudioToolbox, which is hardware-assisted on Apple Silicon. Everywhere
+else, throughput comes from running several encoders in parallel. The probe code
+is still present behind the `ENABLE_HWACCEL_PROBE` constant if you want to
+experiment with it.
 
 ---
 
@@ -137,24 +177,73 @@ The summary panel at the end of each batch shows which hardware acceleration met
 
 A `.cue` file is a plain-text index that maps timestamps to individual tracks within a single monolithic audio file (a "disc image"). This format is common for lossless rips of full CDs.
 
-When the app finds a `.flac` file with a matching `.cue` file in the same directory (same base name, e.g. `album.flac` + `album.cue`), it:
+When the app finds a `.flac` file with a matching `.cue` file in the same
+directory — `album.cue` or `album.flac.cue`, matched case-insensitively — it:
 
-1. Parses the CUE sheet to extract track numbers, titles, performers, and `INDEX 01` timestamps.
+1. Parses the CUE sheet for track numbers, titles, performers, `REM DATE`, `REM GENRE`, and `INDEX` timestamps. Both `INDEX 01` and the unpadded `INDEX 1` are accepted; `INDEX 00` is treated as a pregap and only used when no `INDEX 01` follows.
 2. Converts each `MM:SS:FF` timestamp to seconds (`MM×60 + SS + FF÷75`).
-3. Calls ffmpeg once per track, using `-ss` (start) and `-t` (duration) to extract only that segment — no temporary file is written; the segment is piped directly into the AAC encoder.
-4. Applies per-track metadata (title, track number, performer, album) via `-metadata` flags.
-5. Names output files as `{track_number:02d} - {title}.m4a`, sanitizing any characters invalid in filenames.
-6. Places all tracks in a subfolder named after the source FLAC file (within the mirrored output path).
+3. Calls ffmpeg once per track, using `-ss` (start) and `-t` (duration) to extract only that segment — no temporary file is written.
+4. Applies per-track metadata (title, `track/total`, artist, album artist, album, date, genre).
+5. Names output files as `{track_number:02d} - {title}.m4a`, sanitizing characters invalid in filenames, Windows reserved names (`CON`, `COM1`, …), and over-long names.
+6. Places all tracks in a subfolder named after the source FLAC file, within the mirrored output path.
 
-If the CUE file is malformed or cannot be parsed, the app falls back to converting the disc image as a single FLAC file and logs a `[WARN]` message.
+Tracks are converted in parallel like any other queue item, and the queue row
+shows aggregate progress (`Converting (7/12)`).
+
+A CUE sheet is rejected — and the disc image is converted as a single file with
+a `[WARN]` — when it cannot be decoded, has no usable `INDEX` timestamps, lists
+more than one `FILE` (that is a per-track cue, not a disc image), or has offsets
+that do not strictly increase. A sheet whose offsets run past the end of the
+audio is caught before ffmpeg is invoked and reported as a mismatch rather than
+producing silent tracks.
 
 ---
 
 ## Metadata handling
 
 - All metadata tags from the source FLAC are preserved via `-map_metadata 0`.
-- ReplayGain tags (`REPLAYGAIN_TRACK_GAIN`, `REPLAYGAIN_TRACK_PEAK`, `REPLAYGAIN_ALBUM_GAIN`, `REPLAYGAIN_ALBUM_PEAK`) are explicitly stripped from the output.
-- Embedded album art (cover image) is passed through losslessly via `-map 0:v? -c:v copy`.
+- ReplayGain and EBU R128 loudness tags (`REPLAYGAIN_*`, `R128_*`) are explicitly stripped from the output.
+- Every output is written with `-movflags +faststart`, so the MP4 index sits at the front of the file.
+- Every conversion is verified after the fact: a non-zero ffmpeg exit, a header-only output, or an output substantially shorter than requested is reported as a failure and the file is deleted. ffmpeg exits 0 in several of those cases, so exit status alone is not trusted.
+
+---
+
+## Cover art
+
+Every output file gets an embedded cover image where one can be found. Art can
+come from two places:
+
+| Source | How it is found |
+|--------|-----------------|
+| **Embedded** | The attached picture already inside the source FLAC. |
+| **Folder image** | A separate image file sitting next to the source. |
+
+Folder images are looked for in the file's own directory and then one level up
+(so `Album/cover.jpg` is found for `Album/CD1/track.flac`), in this order:
+
+1. an image named after the source file — `album.flac` → `album.jpg`
+2. a conventional cover name — `cover`, `folder`, `front`, `albumart`, `album`, `art`, `artwork`, `thumb`, and names beginning or ending with one of those
+3. the only image in the folder, if there is exactly one
+
+Recognised extensions are `.jpg`, `.jpeg`, `.png`, `.webp`, `.bmp`, `.tif` and
+`.tiff`. JPEG and PNG are copied into the MP4 untouched; anything else is
+re-encoded to JPEG, because MP4 cover art must be JPEG or PNG. If a folder holds
+several images and none matches a known name, none is guessed.
+
+The **Cover art** dropdown chooses the precedence:
+
+| Mode | Behaviour |
+|------|-----------|
+| *Embedded, then folder image* (default) | Use the file's own art; fall back to a folder image. |
+| *Folder image, then embedded* | Prefer the folder image, which is usually higher resolution. |
+| *Embedded only* | Never read folder images. |
+| *Folder image only* | Ignore whatever is inside the source file. |
+| *No cover art* | Write audio only. |
+
+The cover stream is explicitly flagged `attached_pic`, which is what players use
+to tell an album cover from a video track. For CUE-split discs the image is
+attached to **every** track, and it is added as a second ffmpeg input so that the
+per-track `-ss` offset never applies to it.
 
 ---
 
@@ -165,4 +254,24 @@ Tested on:
 - **Ubuntu 22.04 / Debian 12**
 - **Windows 10 / 11**
 
-The app uses only stdlib modules (`tkinter`, `subprocess`, `threading`, `queue`, `pathlib`, `re`, `shutil`) for its core. The optional `tkinterdnd2` package adds drag-and-drop support and is the only `pip install` step that the app can take advantage of.
+The app uses only stdlib modules (`tkinter`, `subprocess`, `threading`, `queue`, `concurrent.futures`, `pathlib`, `re`, `json`, `shutil`) for its core. The optional `tkinterdnd2` package adds drag-and-drop support and is the only `pip install` step that the app can take advantage of.
+
+---
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+`tests/test_flac2m4a.py` covers the pure logic (CUE parsing, path planning,
+filename sanitizing, cover-art resolution, command construction) and needs no
+external tools. `tests/test_conversion.py` runs real conversions end to end and
+is skipped automatically when ffmpeg or ffprobe is not on `PATH`.
+
+---
+
+## Audit
+
+[`AUDIT.md`](AUDIT.md) records the findings from a full review of the codebase —
+what was wrong, how each finding was verified, and what changed.
