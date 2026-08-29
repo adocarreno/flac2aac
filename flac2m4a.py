@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """
-flac2m4a.py — Cross-platform FLAC to M4A/AAC converter with GPU acceleration support.
+flac2m4a.py — Cross-platform FLAC to M4A/AAC converter.
+
+Converts FLAC files (and CUE-indexed disc images) to M4A/AAC, mirroring the
+source directory structure, preserving metadata, and embedding cover art.
 """
 
 # =============================================================================
@@ -10,6 +13,7 @@ flac2m4a.py — Cross-platform FLAC to M4A/AAC converter with GPU acceleration s
 import os
 import re
 import sys
+import json
 import time
 import queue
 import shutil
@@ -31,7 +35,7 @@ except ImportError:
     _TkBase = tk.Tk
 
 APP_NAME = "FLAC → M4A"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 BG_DARK = "#1a1a1a"
 BG_SURFACE = "#242424"
@@ -48,39 +52,93 @@ REPLAYGAIN_TAGS = [
     "REPLAYGAIN_TRACK_PEAK",
     "REPLAYGAIN_ALBUM_GAIN",
     "REPLAYGAIN_ALBUM_PEAK",
+    "REPLAYGAIN_REFERENCE_LOUDNESS",
+    "R128_TRACK_GAIN",
+    "R128_ALBUM_GAIN",
 ]
 
 INVALID_FILENAME_CHARS = r'<>:"/\|?*'
+# Windows refuses these stems regardless of extension.
+WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+MAX_FILENAME_CHARS = 120
+
+SOURCE_EXTENSIONS = (".flac",)
+
+# Cover art
+COVER_IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff")
+# Codecs that MP4 can carry as an attached picture without re-encoding.
+COVER_COPYABLE_CODECS = {"mjpeg", "png"}
+# Stem names looked for in the source folder, in priority order.
+COVER_BASENAMES = (
+    "cover", "folder", "front", "albumart", "albumartsmall",
+    "album", "art", "artwork", "thumb", "case", "frontcover",
+)
+
+COVER_MODE_LABELS = {
+    "embedded_first": "Embedded, then folder image",
+    "external_first": "Folder image, then embedded",
+    "embedded_only": "Embedded only",
+    "external_only": "Folder image only",
+    "none": "No cover art",
+}
+COVER_MODE_ORDER = [
+    "embedded_first", "external_first", "embedded_only", "external_only", "none",
+]
+
+# Hardware-accelerated *decode* (-hwaccel) applies to video only; it does
+# nothing for a FLAC → AAC audio pipeline, and the probe used to detect it
+# returns success even for a bogus accelerator name. The probe is therefore
+# disabled: it cost several seconds of startup time and reported GPU
+# acceleration that was never actually in effect. Set to True only to
+# experiment; see AUDIT.md for the measurements behind this.
+ENABLE_HWACCEL_PROBE = False
+
+# GUI pacing. The queue is bounded so a fast worker pool cannot outrun the
+# Tk main loop and grow an unbounded backlog of pending widget updates.
+MSG_QUEUE_MAXSIZE = 4096
+POLL_INTERVAL_MS = 50
+POLL_BUDGET_SECONDS = 0.03   # max time per tick spent draining messages
+LOG_MAX_LINES = 4000         # trimmed from the top beyond this
+
+
+def default_worker_count() -> int:
+    """Sensible default number of concurrent ffmpeg processes."""
+    try:
+        cpus = len(os.sched_getaffinity(0))  # type: ignore[attr-defined]
+    except AttributeError:
+        cpus = os.cpu_count() or 2
+    return max(1, min(8, cpus - 1 if cpus > 2 else 1))
 
 
 # =============================================================================
-# SECTION 2: ffmpeg detection and capability check
+# SECTION 2: Subprocess helpers
 # =============================================================================
 
-class EncoderConfig:
-    """Holds detected encoder and hardware acceleration state."""
+def _no_window_kwargs() -> dict:
+    """Keep console windows from flashing on Windows, and never inherit stdin.
 
-    def __init__(self):
-        self.ffmpeg_available: bool = False
-        self.encoder: str = "aac"
-        self.encoder_flags: list = []
-        self.hwaccel_flags: list = []
-        self.hwaccel_label: str = "none"
-        self.status_label: str = "ffmpeg not found"
+    ffmpeg reads stdin for interactive commands; in a batch loop that can steal
+    terminal input and stall the run. Every child gets a closed stdin.
+    """
+    kwargs = {"stdin": subprocess.DEVNULL}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    return kwargs
 
 
 def _run_silent(cmd: list, timeout: int = 10) -> tuple:
     """Run a command silently, return (returncode, stdout, stderr)."""
     try:
-        kwargs = {}
-        if sys.platform == "win32":
-            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         result = subprocess.run(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=timeout,
-            **kwargs,
+            **_no_window_kwargs(),
         )
         return (
             result.returncode,
@@ -91,41 +149,57 @@ def _run_silent(cmd: list, timeout: int = 10) -> tuple:
         return -1, "", ""
 
 
+# =============================================================================
+# SECTION 3: ffmpeg detection and capability check
+# =============================================================================
+
+class EncoderConfig:
+    """Holds detected encoder state."""
+
+    def __init__(self):
+        self.ffmpeg_available: bool = False
+        self.ffprobe_available: bool = False
+        self.encoder: str = "aac"
+        self.encoder_flags: list = []
+        self.hwaccel_flags: list = []
+        self.hwaccel_label: str = "none"
+        self.status_label: str = "ffmpeg not found"
+
+
 def detect_ffmpeg_capabilities() -> EncoderConfig:
     cfg = EncoderConfig()
 
     if not shutil.which("ffmpeg"):
-        cfg.ffmpeg_available = False
         cfg.status_label = "ffmpeg not found — install from https://ffmpeg.org/download.html"
         return cfg
 
     rc, _, _ = _run_silent(["ffmpeg", "-version"])
     if rc not in (0, 1):
-        cfg.ffmpeg_available = False
         cfg.status_label = "ffmpeg not found — install from https://ffmpeg.org/download.html"
         return cfg
 
     cfg.ffmpeg_available = True
+    cfg.ffprobe_available = shutil.which("ffprobe") is not None
 
-    # Get encoder list
     _, enc_out, enc_err = _run_silent(["ffmpeg", "-encoders"])
     encoders_output = enc_out + enc_err
 
     has_fdk = "libfdk_aac" in encoders_output
     has_aac_at = "aac_at" in encoders_output
-
     system = platform.system()
 
-    # macOS: prefer aac_at (AudioToolbox, hardware-assisted)
     if system == "Darwin" and has_aac_at:
+        # NOTE: aac_at's -q:a scale runs 0..14 with *lower* meaning better
+        # (libavcodec maps it to kAudioCodecPropertySoundQualityForVBR as
+        # 127 - q*9). -q:a 2 lands around 150 kbps on dense material, which is
+        # comparable to libfdk_aac -vbr 5. This is the historical setting and
+        # is kept so existing libraries stay consistent.
         cfg.encoder = "aac_at"
-        cfg.encoder_flags = ["-c:a", "aac_at", "-q:a", "2", "-cutoff", "20000"]
-        cfg.hwaccel_flags = []
-        cfg.hwaccel_label = "AudioToolbox"
+        cfg.encoder_flags = ["-c:a", "aac_at", "-q:a", "2"]
+        cfg.hwaccel_label = "AudioToolbox (hardware-assisted encode)"
         cfg.status_label = "Encoder: aac_at (macOS AudioToolbox, hardware-assisted)"
         return cfg
 
-    # Determine CPU audio encoder
     if has_fdk:
         cfg.encoder = "libfdk_aac"
         cfg.encoder_flags = [
@@ -134,266 +208,671 @@ def detect_ffmpeg_capabilities() -> EncoderConfig:
             "-afterburner", "1",
             "-cutoff", "20000",
         ]
-        base_label = "libfdk_aac"
+        cfg.status_label = "Encoder: libfdk_aac (preferred)"
     else:
         cfg.encoder = "aac"
         cfg.encoder_flags = ["-c:a", "aac", "-q:a", "2"]
-        base_label = "aac (fallback, CPU only)"
-
-    # GPU / hardware decode probes for Windows and Linux
-    if system in ("Windows", "Linux"):
-        cuda_cmd = [
-            "ffmpeg", "-hwaccel", "cuda",
-            "-f", "lavfi", "-i", "anullsrc=r=44100",
-            "-t", "0.1", "-c:a", "aac", "-f", "null", "-",
-        ]
-        rc_cuda, _, _ = _run_silent(cuda_cmd, timeout=8)
-        if rc_cuda == 0:
-            cfg.hwaccel_flags = ["-hwaccel", "cuda"]
-            cfg.hwaccel_label = "CUDA"
-            gpu_label = "GPU decode: CUDA"
-            if has_fdk:
-                cfg.status_label = f"Encoder: libfdk_aac · {gpu_label}"
-            else:
-                cfg.status_label = f"Encoder: aac · {gpu_label}"
-            return cfg
-
-    if system == "Linux":
-        vaapi_device = "/dev/dri/renderD128"
-        if Path(vaapi_device).exists():
-            vaapi_cmd = [
-                "ffmpeg",
-                "-vaapi_device", vaapi_device,
-                "-hwaccel", "vaapi",
-                "-f", "lavfi", "-i", "anullsrc",
-                "-t", "0.1", "-c:a", "aac", "-f", "null", "-",
-            ]
-            rc_vaapi, _, _ = _run_silent(vaapi_cmd, timeout=8)
-            if rc_vaapi == 0:
-                cfg.hwaccel_flags = ["-vaapi_device", vaapi_device, "-hwaccel", "vaapi"]
-                cfg.hwaccel_label = "VAAPI"
-                gpu_label = "GPU decode: VAAPI"
-                if has_fdk:
-                    cfg.status_label = f"Encoder: libfdk_aac · {gpu_label}"
-                else:
-                    cfg.status_label = f"Encoder: aac · {gpu_label}"
-                return cfg
-
-    # No hardware acceleration available
-    cfg.hwaccel_flags = []
-    cfg.hwaccel_label = "none"
-    if has_fdk:
-        cfg.status_label = "Encoder: libfdk_aac (preferred)"
-    else:
         cfg.status_label = (
             "Encoder: aac (fallback — install ffmpeg with fdk support for better quality)"
         )
 
+    cfg.hwaccel_label = "CPU"
+
+    if ENABLE_HWACCEL_PROBE and system in ("Windows", "Linux"):
+        cfg.hwaccel_flags, cfg.hwaccel_label = _probe_hwaccel(system)
+
     return cfg
 
 
+def _probe_hwaccel(system: str) -> tuple:
+    """Legacy hardware-decode probe. Disabled by default — see ENABLE_HWACCEL_PROBE."""
+    rc, _, _ = _run_silent(
+        ["ffmpeg", "-hwaccel", "cuda", "-f", "lavfi", "-i", "anullsrc=r=44100",
+         "-t", "0.1", "-c:a", "aac", "-f", "null", "-"],
+        timeout=8,
+    )
+    if rc == 0:
+        return ["-hwaccel", "cuda"], "CUDA"
+    if system == "Linux" and Path("/dev/dri/renderD128").exists():
+        rc, _, _ = _run_silent(
+            ["ffmpeg", "-vaapi_device", "/dev/dri/renderD128", "-hwaccel", "vaapi",
+             "-f", "lavfi", "-i", "anullsrc", "-t", "0.1", "-c:a", "aac", "-f", "null", "-"],
+            timeout=8,
+        )
+        if rc == 0:
+            return ["-vaapi_device", "/dev/dri/renderD128", "-hwaccel", "vaapi"], "VAAPI"
+    return [], "CPU"
+
+
 # =============================================================================
-# SECTION 3: CUE sheet parser
+# SECTION 4: Source probing (one ffprobe call per source file, cached)
 # =============================================================================
+
+class SourceInfo:
+    __slots__ = ("sample_rate", "has_embedded_cover", "cover_codec", "duration")
+
+    def __init__(self, sample_rate=None, has_embedded_cover=False,
+                 cover_codec=None, duration=None):
+        self.sample_rate = sample_rate
+        self.has_embedded_cover = has_embedded_cover
+        self.cover_codec = cover_codec
+        self.duration = duration
+
+
+def probe_source(path: Path) -> SourceInfo:
+    """Probe sample rate, duration and embedded cover art in a single ffprobe call."""
+    if not shutil.which("ffprobe"):
+        return SourceInfo()
+    rc, out, _ = _run_silent(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries",
+            "stream=index,codec_type,codec_name,sample_rate:"
+            "stream_disposition=attached_pic:"
+            "format=duration",
+            "-of", "json",
+            str(path),
+        ],
+        timeout=20,
+    )
+    if rc != 0:
+        return SourceInfo()
+    try:
+        data = json.loads(out)
+    except (ValueError, TypeError):
+        return SourceInfo()
+
+    info = SourceInfo()
+    for stream in data.get("streams", []):
+        ctype = stream.get("codec_type")
+        if ctype == "audio" and info.sample_rate is None:
+            try:
+                info.sample_rate = int(stream.get("sample_rate"))
+            except (TypeError, ValueError):
+                pass
+        elif ctype == "video" and not info.has_embedded_cover:
+            disp = stream.get("disposition") or {}
+            if disp.get("attached_pic"):
+                info.has_embedded_cover = True
+                info.cover_codec = stream.get("codec_name")
+    try:
+        info.duration = float((data.get("format") or {}).get("duration"))
+    except (TypeError, ValueError):
+        pass
+    return info
+
+
+def probe_duration(path: Path) -> Optional[float]:
+    """Cheap duration-only probe, used to verify a finished output."""
+    if not shutil.which("ffprobe"):
+        return None
+    rc, out, _ = _run_silent(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+        timeout=15,
+    )
+    if rc != 0:
+        return None
+    try:
+        return float(out.strip())
+    except ValueError:
+        return None
+
+
+class ProbeCache:
+    """Thread-safe memo of SourceInfo keyed by resolved path."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._cache: dict = {}
+
+    def get(self, path: Path) -> SourceInfo:
+        key = str(path)
+        with self._lock:
+            hit = self._cache.get(key)
+        if hit is not None:
+            return hit
+        info = probe_source(path)
+        with self._lock:
+            # A concurrent probe of the same path is harmless; keep the first.
+            return self._cache.setdefault(key, info)
+
+
+AAC_SAMPLE_RATES = frozenset(
+    (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000)
+)
+
+
+def compute_target_rate(source_rate: Optional[int]) -> int:
+    """Pick the output sample rate based on the source rate family.
+
+    High-resolution material is brought down to the nearest CD/DVD family rate.
+    Rates at or below 48 kHz that AAC supports natively are passed through
+    untouched — resampling 32 kHz up to 44.1 kHz only wastes bitrate.
+    """
+    if not source_rate or source_rate <= 0:
+        return 44100
+    if source_rate <= 48000 and source_rate in AAC_SAMPLE_RATES:
+        return source_rate
+    if source_rate % 44100 == 0:
+        return 44100
+    if source_rate % 48000 == 0:
+        return 48000
+    return 44100
+
+
+# =============================================================================
+# SECTION 5: CUE sheet parser
+# =============================================================================
+
+_CUE_FILE_RE = re.compile(r'^FILE\s+(?:"(.+?)"|(\S+))\s+\w+\s*$', re.IGNORECASE)
+_CUE_TITLE_RE = re.compile(r'^TITLE\s+(?:"(.*?)"|(.+?))\s*$', re.IGNORECASE)
+_CUE_PERFORMER_RE = re.compile(r'^PERFORMER\s+(?:"(.*?)"|(.+?))\s*$', re.IGNORECASE)
+_CUE_TRACK_RE = re.compile(r'^TRACK\s+(\d+)\s+(\S+)\s*$', re.IGNORECASE)
+_CUE_INDEX_RE = re.compile(r'^INDEX\s+(\d+)\s+(\d+):(\d+):(\d+)\s*$', re.IGNORECASE)
+_CUE_REM_RE = re.compile(r'^REM\s+(\w+)\s+(?:"(.*?)"|(.+?))\s*$', re.IGNORECASE)
+
+
+def _cue_value(match) -> str:
+    """Return the quoted or bare capture from a CUE line match."""
+    return (match.group(1) if match.group(1) is not None else match.group(2) or "").strip()
+
 
 def parse_cue(cue_path: Path) -> list:
     """
     Parse a CUE sheet. Returns a list of track dicts:
-      {track_num, title, performer, album, start_seconds, index_str}
-    Returns empty list on parse failure.
+      {track_num, title, performer, album, album_artist, date, genre,
+       start_seconds, file_name, track_total}
+    Returns an empty list on parse failure.
     """
     try:
         raw = cue_path.read_bytes()
-        text = None
-        for enc in ("utf-8-sig", "utf-8", "latin-1"):
-            try:
-                text = raw.decode(enc)
-                break
-            except UnicodeDecodeError:
-                continue
-        if text is None:
-            return []
     except OSError:
         return []
 
+    text = None
+    for enc in ("utf-8-sig", "utf-8", "utf-16", "cp1252", "latin-1"):
+        try:
+            text = raw.decode(enc)
+            break
+        except (UnicodeDecodeError, LookupError):
+            continue
+    if text is None:
+        return []
+
     tracks = []
-    current_track = None
+    current = None
     album_title = ""
     album_performer = ""
+    album_date = ""
+    album_genre = ""
+    current_file = ""
 
     for line in text.splitlines():
         line = line.strip()
+        if not line:
+            continue
 
-        m = re.match(r'^FILE\s+"?(.+?)"?\s+\w+\s*$', line, re.IGNORECASE)
+        m = _CUE_REM_RE.match(line)
         if m:
-            album_title = Path(m.group(1)).stem
+            key = m.group(1).upper()
+            value = (m.group(2) if m.group(2) is not None else m.group(3) or "").strip()
+            if key == "DATE":
+                album_date = value
+            elif key == "GENRE":
+                album_genre = value
             continue
 
-        m = re.match(r'^TITLE\s+"?(.+?)"?\s*$', line, re.IGNORECASE)
-        if m and current_track is None:
-            album_title = m.group(1).strip('"')
-            continue
-
-        m = re.match(r'^PERFORMER\s+"?(.+?)"?\s*$', line, re.IGNORECASE)
-        if m and current_track is None:
-            album_performer = m.group(1).strip('"')
-            continue
-
-        m = re.match(r'^TRACK\s+(\d+)\s+AUDIO\s*$', line, re.IGNORECASE)
+        m = _CUE_FILE_RE.match(line)
         if m:
-            if current_track is not None:
-                tracks.append(current_track)
-            current_track = {
+            # Record which audio file the following tracks belong to. This must
+            # NOT touch the album title: in a standard CUE sheet the disc TITLE
+            # appears above FILE, and overwriting it here replaced every track's
+            # album tag with the source filename.
+            current_file = (m.group(1) or m.group(2) or "").strip()
+            continue
+
+        m = _CUE_TRACK_RE.match(line)
+        if m:
+            if current is not None:
+                tracks.append(current)
+            current = {
                 "track_num": int(m.group(1)),
                 "title": "",
                 "performer": album_performer,
                 "album": album_title,
-                "start_seconds": 0.0,
-                "index_str": "",
+                "album_artist": album_performer,
+                "date": album_date,
+                "genre": album_genre,
+                "start_seconds": None,
+                "file_name": current_file,
+                "is_audio": m.group(2).upper() == "AUDIO",
             }
             continue
 
-        if current_track is None:
-            continue
-
-        m = re.match(r'^TITLE\s+"?(.+?)"?\s*$', line, re.IGNORECASE)
+        m = _CUE_TITLE_RE.match(line)
         if m:
-            current_track["title"] = m.group(1).strip('"')
+            value = _cue_value(m)
+            if current is None:
+                album_title = value
+            else:
+                current["title"] = value
             continue
 
-        m = re.match(r'^PERFORMER\s+"?(.+?)"?\s*$', line, re.IGNORECASE)
+        m = _CUE_PERFORMER_RE.match(line)
         if m:
-            current_track["performer"] = m.group(1).strip('"')
+            value = _cue_value(m)
+            if current is None:
+                album_performer = value
+            else:
+                current["performer"] = value
             continue
 
-        m = re.match(r'^INDEX\s+01\s+(\d+):(\d+):(\d+)\s*$', line, re.IGNORECASE)
-        if m:
-            mm, ss, ff = int(m.group(1)), int(m.group(2)), int(m.group(3))
-            current_track["start_seconds"] = mm * 60 + ss + ff / 75.0
-            current_track["index_str"] = f"{mm}:{ss:02d}:{ff:02d}"
+        m = _CUE_INDEX_RE.match(line)
+        if m and current is not None:
+            # Accept "INDEX 1" as well as "INDEX 01". INDEX 00 is the pregap and
+            # is only used when no INDEX 01 follows.
+            idx = int(m.group(1))
+            mm, ss, ff = int(m.group(2)), int(m.group(3)), int(m.group(4))
+            seconds = mm * 60 + ss + ff / 75.0
+            if idx == 1 or current["start_seconds"] is None:
+                current["start_seconds"] = seconds
             continue
 
-    if current_track is not None:
-        tracks.append(current_track)
+    if current is not None:
+        tracks.append(current)
 
-    return tracks
+    # Backfill album-level tags that were only discovered after the first TRACK,
+    # and drop anything that never got a usable start time.
+    cleaned = []
+    for t in tracks:
+        if not t.pop("is_audio", True):
+            continue
+        if t["start_seconds"] is None:
+            continue
+        t["album"] = t["album"] or album_title
+        t["album_artist"] = t["album_artist"] or album_performer
+        t["performer"] = t["performer"] or album_performer
+        t["date"] = t["date"] or album_date
+        t["genre"] = t["genre"] or album_genre
+        cleaned.append(t)
+
+    # A CUE that indexes several different FILEs is a per-track cue, not a disc
+    # image; splitting one monolithic FLAC by those offsets would be wrong.
+    distinct_files = {t["file_name"] for t in cleaned if t["file_name"]}
+    if len(distinct_files) > 1:
+        return []
+
+    # Offsets must increase; a malformed sheet that goes backwards would yield a
+    # negative duration, which ffmpeg rejects after writing a 0-byte file.
+    cleaned.sort(key=lambda t: (t["start_seconds"], t["track_num"]))
+    for a, b in zip(cleaned, cleaned[1:]):
+        if b["start_seconds"] <= a["start_seconds"]:
+            return []
+
+    total = len(cleaned)
+    for t in cleaned:
+        t["track_total"] = total
+    return cleaned
 
 
 # =============================================================================
-# SECTION 4: File discovery
+# SECTION 6: File and cover-art discovery
 # =============================================================================
 
-def scan_folder(path: Path) -> list:
-    """Recursively find all *.flac files under path."""
-    return sorted(path.rglob("*.flac"))
+def scan_folder(path: Path, cancel_event: Optional[threading.Event] = None,
+                progress_cb=None) -> list:
+    """Recursively find audio source files under path.
 
-
-def detect_cue_pairs(files: list) -> list:
+    Uses os.walk rather than Path.rglob so that the extension match is
+    case-insensitive on every platform (rglob("*.flac") silently misses
+    "TRACK.FLAC" on Linux), and so the walk can be cancelled and can report
+    progress instead of blocking the caller with no feedback.
     """
-    For each FLAC path, return an annotated dict:
-      {path, cue_path (or None), is_disc_image}
+    found = []
+    exts = tuple(e.lower() for e in SOURCE_EXTENSIONS)
+    for dirpath, dirnames, filenames in os.walk(path, onerror=lambda e: None):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        dirnames.sort()
+        for name in sorted(filenames):
+            if name.lower().endswith(exts):
+                found.append(Path(dirpath) / name)
+        if progress_cb is not None:
+            progress_cb(len(found), dirpath)
+    found.sort()
+    return found
+
+
+_CUE_DIR_CACHE: dict = {}
+_CUE_DIR_LOCK = threading.Lock()
+
+
+def _cue_files_in(folder: Path) -> dict:
+    """Map lowercased name -> path for every *.cue in folder, cached.
+
+    Enqueueing a folder asks about every file in it; without the cache that is
+    one directory listing per file, which is painful on a network share.
     """
-    annotated = []
-    for f in files:
-        cue = f.with_suffix(".cue")
-        if not cue.exists():
-            cue = None
-        annotated.append({
-            "path": f,
-            "cue_path": cue,
-            "is_disc_image": cue is not None,
-        })
-    return annotated
+    key = str(folder)
+    with _CUE_DIR_LOCK:
+        hit = _CUE_DIR_CACHE.get(key)
+    if hit is not None:
+        return hit
+    found = {}
+    try:
+        for entry in os.scandir(folder):
+            try:
+                if entry.is_file() and entry.name.lower().endswith(".cue"):
+                    found[entry.name.lower()] = Path(entry.path)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    with _CUE_DIR_LOCK:
+        return _CUE_DIR_CACHE.setdefault(key, found)
+
+
+def forget_cue_cache():
+    """Drop the cached directory listings (call when the queue is rebuilt)."""
+    with _CUE_DIR_LOCK:
+        _CUE_DIR_CACHE.clear()
+
+
+def find_cue_for(flac_path: Path) -> Optional[Path]:
+    """Locate the CUE sheet belonging to a FLAC, case-insensitively.
+
+    Accepts both "album.cue" and "album.flac.cue".
+    """
+    available = _cue_files_in(flac_path.parent)
+    if not available:
+        return None
+    for name in ((flac_path.stem + ".cue").lower(), (flac_path.name + ".cue").lower()):
+        if name in available:
+            return available[name]
+    return None
+
+
+class CoverFinder:
+    """Finds an external cover image for a source file, caching per directory."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._dir_cache: dict = {}
+
+    def _images_in(self, folder: Path) -> list:
+        key = str(folder)
+        with self._lock:
+            if key in self._dir_cache:
+                return self._dir_cache[key]
+        images = []
+        try:
+            for entry in os.scandir(folder):
+                try:
+                    if not entry.is_file():
+                        continue
+                except OSError:
+                    continue
+                if entry.name.startswith("."):
+                    continue
+                if Path(entry.name).suffix.lower() in COVER_IMAGE_EXTENSIONS:
+                    images.append(Path(entry.path))
+        except OSError:
+            images = []
+        images.sort()
+        with self._lock:
+            self._dir_cache[key] = images
+        return images
+
+    def find(self, source_path: Path) -> Optional[Path]:
+        """Return the best external cover image for source_path, or None.
+
+        Search order, in the file's own folder and then one level up:
+          1. an image named after the source file  (album.flac → album.jpg)
+          2. a conventional cover name             (cover / folder / front / …)
+          3. the only image in the folder, if there is exactly one
+        """
+        folder = source_path.parent
+        stem = source_path.stem.lower()
+
+        for level, directory in enumerate((folder, folder.parent)):
+            if level == 1 and directory == folder:
+                break
+            images = self._images_in(directory)
+            if not images:
+                continue
+            by_stem = {}
+            for img in images:
+                by_stem.setdefault(img.stem.lower(), img)
+
+            if level == 0 and stem in by_stem:
+                return by_stem[stem]
+            for name in COVER_BASENAMES:
+                if name in by_stem:
+                    return by_stem[name]
+            # Fuzzy: "Album Name - front.jpg" and friends.
+            for img in images:
+                low = img.stem.lower()
+                if any(low.startswith(n) or low.endswith(n) for n in COVER_BASENAMES):
+                    return img
+            if level == 0 and len(images) == 1:
+                return images[0]
+        return None
+
+
+def resolve_cover(source_path: Path, mode: str, info: SourceInfo,
+                  finder: CoverFinder) -> tuple:
+    """Decide where this file's cover art comes from.
+
+    Returns (kind, path) where kind is "embedded", "external" or None.
+    """
+    if mode == "none":
+        return None, None
+
+    external = None
+    if mode in ("external_first", "external_only", "embedded_first"):
+        # Only pay for the directory listing when an external cover could win.
+        if mode != "embedded_first" or not info.has_embedded_cover:
+            external = finder.find(source_path)
+
+    if mode == "embedded_only":
+        return ("embedded", None) if info.has_embedded_cover else (None, None)
+    if mode == "external_only":
+        return ("external", external) if external else (None, None)
+    if mode == "external_first":
+        if external:
+            return "external", external
+        return ("embedded", None) if info.has_embedded_cover else (None, None)
+    # embedded_first
+    if info.has_embedded_cover:
+        return "embedded", None
+    return ("external", external) if external else (None, None)
 
 
 # =============================================================================
-# SECTION 5: Path mirroring logic
+# SECTION 7: Output path planning
 # =============================================================================
 
 def _common_ancestor(paths: list) -> Optional[Path]:
     """Return the deepest common ancestor directory of a list of file paths."""
     if not paths:
         return None
-    dirs = [p.parent for p in paths]
+    it = iter(paths)
     try:
-        parts_list = [list(d.parts) for d in dirs]
-        common = []
-        for group in zip(*parts_list):
-            if len(set(group)) == 1:
-                common.append(group[0])
-            else:
-                break
+        common = list(next(it).parent.parts)
+    except StopIteration:
+        return None
+    for p in it:
+        parts = p.parent.parts
+        limit = min(len(common), len(parts))
+        n = 0
+        while n < limit and common[n] == parts[n]:
+            n += 1
+        common = common[:n]
         if not common:
             return None
-        return Path(*common)
-    except (TypeError, ValueError):
+    if not common:
         return None
+    return Path(*common)
 
 
-def mirror_path(source_path: Path, source_roots: list, dest_root: Path) -> tuple:
+def mirror_path(source_path: Path, ancestor: Optional[Path], dest_root: Path) -> tuple:
+    """Compute the output directory mirroring the source structure.
+
+    Takes a pre-computed ancestor rather than the whole file list: recomputing
+    the common ancestor once per file made the planning step quadratic in the
+    size of the queue.
+
+    Returns (output_dir, flat_fallback_used).
     """
-    Compute the output path mirroring the source structure.
-    Returns (output_stem_path, flat_fallback_used).
-    output_stem_path has no extension; caller appends .m4a.
-    """
-    ancestor = _common_ancestor(source_roots)
     if ancestor is None:
-        return dest_root / source_path.stem, True
+        return dest_root, True
     try:
         relative = source_path.parent.relative_to(ancestor)
-        return dest_root / relative / source_path.stem, False
     except ValueError:
-        return dest_root / source_path.stem, True
-
-
-# =============================================================================
-# SECTION 6: Conversion functions
-# =============================================================================
-
-def probe_sample_rate(path: Path) -> Optional[int]:
-    """Return the source audio sample rate in Hz, or None if probing fails."""
-    if not shutil.which("ffprobe"):
-        return None
-    rc, out, _ = _run_silent(
-        [
-            "ffprobe", "-v", "error",
-            "-select_streams", "a:0",
-            "-show_entries", "stream=sample_rate",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            str(path),
-        ],
-        timeout=5,
-    )
-    if rc != 0:
-        return None
-    try:
-        return int(out.strip())
-    except ValueError:
-        return None
-
-
-def compute_target_rate(source_rate: Optional[int]) -> int:
-    """Pick the output sample rate based on the source rate family.
-
-    Multiples of 44100 stay in the 44.1 kHz family.
-    Multiples of 48000 (that aren't also 44.1 multiples) move to 48 kHz.
-    Anything else falls back to 44.1 kHz.
-    """
-    if source_rate:
-        if source_rate % 44100 == 0:
-            return 44100
-        if source_rate % 48000 == 0:
-            return 48000
-    return 44100
+        return dest_root, True
+    return dest_root / relative, False
 
 
 def _sanitize_filename(name: str) -> str:
-    """Replace characters invalid in filenames with underscores."""
-    for ch in INVALID_FILENAME_CHARS:
-        name = name.replace(ch, "_")
+    """Make a string safe to use as a filename on every supported platform."""
+    name = "".join("_" if (ch in INVALID_FILENAME_CHARS or ord(ch) < 32) else ch
+                   for ch in name)
     name = name.strip(". ")
-    return name or "_"
+    if not name:
+        return "_"
+    if len(name) > MAX_FILENAME_CHARS:
+        name = name[:MAX_FILENAME_CHARS].rstrip(". ") or "_"
+    if name.upper() in WINDOWS_RESERVED_NAMES:
+        name = "_" + name
+    return name
 
+
+def _dedupe_output(path: Path, taken: set) -> Path:
+    """Return a path not already claimed by another job in this batch."""
+    if path not in taken:
+        taken.add(path)
+        return path
+    stem, suffix, parent = path.stem, path.suffix, path.parent
+    n = 2
+    while True:
+        candidate = parent / f"{stem} ({n}){suffix}"
+        if candidate not in taken:
+            taken.add(candidate)
+            return candidate
+        n += 1
+
+
+# =============================================================================
+# SECTION 8: Job model and planning
+# =============================================================================
+
+MIN_OUTPUT_BYTES = 512  # anything smaller is an empty container, not audio
+
+
+class Job:
+    """One ffmpeg invocation: a whole file, or one track of a disc image."""
+
+    __slots__ = ("source", "output", "start", "end", "metadata", "iid",
+                 "label", "is_track")
+
+    def __init__(self, source: Path, output: Path, iid: Optional[str], label: str,
+                 metadata: Optional[dict] = None, start: Optional[float] = None,
+                 end: Optional[float] = None, is_track: bool = False):
+        self.source = source
+        self.output = output
+        self.iid = iid
+        self.label = label
+        self.metadata = metadata or {}
+        self.start = start
+        self.end = end
+        self.is_track = is_track
+
+
+class ConvertOptions:
+    __slots__ = ("cover_mode", "workers", "skip_existing")
+
+    def __init__(self, cover_mode="embedded_first", workers=None, skip_existing=False):
+        self.cover_mode = cover_mode
+        self.workers = workers or default_worker_count()
+        self.skip_existing = skip_existing
+
+
+def plan_jobs(items: list, dest_root: Path) -> tuple:
+    """Expand queue items into a flat list of Jobs.
+
+    Returns (jobs, group_sizes, warnings) where group_sizes maps a queue row id
+    to the number of jobs produced for it.
+
+    This runs once per batch and is linear in the number of jobs; the previous
+    implementation recomputed the common ancestor and rescanned the expanded
+    list for every single item, which made a 1000-item queue quadratic.
+    """
+    warnings = []
+    source_paths = [item["path"] for item in items]
+    ancestor = _common_ancestor(source_paths)
+    if ancestor is None and len(source_paths) > 1:
+        warnings.append(
+            "Files come from unrelated roots — output will be flat (filenames only)."
+        )
+
+    jobs = []
+    group_sizes = {}
+    taken: set = set()
+
+    for item in items:
+        src: Path = item["path"]
+        iid = item.get("iid")
+        out_dir, flat = mirror_path(src, ancestor, dest_root)
+
+        tracks = []
+        if item.get("is_disc_image") and item.get("cue_path"):
+            tracks = parse_cue(item["cue_path"])
+            if not tracks:
+                warnings.append(
+                    f"{item['cue_path'].name}: unusable CUE sheet — "
+                    f"converting {src.name} as a single file."
+                )
+
+        if tracks:
+            disc_dir = out_dir / _sanitize_filename(src.stem)
+            for i, track in enumerate(tracks):
+                title = track["title"] or f"Track {track['track_num']:02d}"
+                out_name = _sanitize_filename(
+                    f"{track['track_num']:02d} - {title}"
+                ) + ".m4a"
+                output = _dedupe_output(disc_dir / out_name, taken)
+                metadata = {
+                    "title": track["title"],
+                    "track": f"{track['track_num']}/{track['track_total']}",
+                    "artist": track["performer"],
+                    "album_artist": track["album_artist"],
+                    "album": track["album"],
+                    "date": track["date"],
+                    "genre": track["genre"],
+                }
+                jobs.append(Job(
+                    source=src,
+                    output=output,
+                    iid=iid,
+                    label=f"{src.name} → {title}",
+                    metadata=metadata,
+                    start=track["start_seconds"],
+                    end=(tracks[i + 1]["start_seconds"] if i + 1 < len(tracks) else None),
+                    is_track=True,
+                ))
+            group_sizes[iid] = len(tracks)
+        else:
+            output = _dedupe_output(out_dir / (_sanitize_filename(src.stem) + ".m4a"), taken)
+            jobs.append(Job(source=src, output=output, iid=iid, label=str(src)))
+            group_sizes[iid] = 1
+
+    return jobs, group_sizes, warnings
+
+
+# =============================================================================
+# SECTION 9: ffmpeg command construction and execution
+# =============================================================================
 
 def build_ffmpeg_cmd(
     input_path: Path,
@@ -403,474 +882,439 @@ def build_ffmpeg_cmd(
     sample_rate: int = 44100,
     start: Optional[float] = None,
     end: Optional[float] = None,
+    cover_kind: Optional[str] = None,
+    cover_path: Optional[Path] = None,
+    cover_codec: Optional[str] = None,
 ) -> list:
-    """Build an ffmpeg command list for a single conversion."""
-    cmd = ["ffmpeg", "-y"]
+    """Build the ffmpeg command for a single conversion.
 
-    # Hardware decode flags before -i
+    Cover art comes from one of two places:
+      * "embedded"  — the attached picture already inside the source file
+      * "external"  — a separate image file, added as a second input
+    Either way the output stream is explicitly flagged `attached_pic`, which is
+    what players use to tell an album cover from a video track.
+    """
+    cmd = ["ffmpeg", "-nostdin", "-y", "-loglevel", "error"]
     cmd += encoder_cfg.hwaccel_flags
 
-    # Input seeking (fast seek before -i for CUE splits)
+    # Fast seek before -i. This only binds to the input that follows, so a
+    # cover image added as input 1 is never affected by the track offset.
     if start is not None and start > 0:
         cmd += ["-ss", f"{start:.6f}"]
-
     cmd += ["-i", str(input_path)]
 
-    # End timestamp (relative to start when -ss is before -i)
+    use_external = cover_kind == "external" and cover_path is not None
+    if use_external:
+        cmd += ["-i", str(cover_path)]
+
     if end is not None:
-        duration = end - (start if start else 0)
+        duration = end - (start or 0.0)
+        if duration <= 0:
+            raise ValueError(
+                f"non-positive track duration ({duration:.3f}s) for {input_path.name}"
+            )
         cmd += ["-t", f"{duration:.6f}"]
 
-    # Map audio and cover art
-    cmd += ["-map", "0:a"]
-    cmd += ["-map", "0:v?", "-c:v", "copy"]
+    cmd += ["-map", "0:a:0"]
 
-    # Audio encoder flags + per-source target sample rate
+    if use_external:
+        cmd += ["-map", "1:v:0"]
+        suffix = cover_path.suffix.lower()
+        if suffix in (".jpg", ".jpeg", ".png"):
+            cmd += ["-c:v", "copy"]
+        else:
+            # MP4 only carries JPEG/PNG as cover art; anything else is re-encoded.
+            cmd += ["-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", "yuvj420p"]
+        cmd += ["-disposition:v:0", "attached_pic"]
+    elif cover_kind == "embedded":
+        cmd += ["-map", "0:v:0?"]
+        if (cover_codec or "").lower() in COVER_COPYABLE_CODECS:
+            cmd += ["-c:v", "copy"]
+        else:
+            cmd += ["-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", "yuvj420p"]
+        cmd += ["-disposition:v:0", "attached_pic"]
+    else:
+        cmd += ["-vn"]
+
     cmd += encoder_cfg.encoder_flags
     cmd += ["-ar", str(sample_rate)]
 
-    # Preserve metadata
+    # Preserve source metadata, then strip loudness tags and apply overrides.
     cmd += ["-map_metadata", "0"]
-
-    # Strip ReplayGain tags
     for tag in REPLAYGAIN_TAGS:
         cmd += ["-metadata", f"{tag}="]
-
-    # Per-track metadata overrides
     for key, value in metadata.items():
         if value:
             cmd += ["-metadata", f"{key}={value}"]
 
+    cmd += ["-movflags", "+faststart"]
     cmd += ["-f", "mp4", str(output_path)]
     return cmd
 
 
-def convert_file(
-    input_path: Path,
-    output_path: Path,
-    encoder_cfg: EncoderConfig,
-) -> tuple:
-    """Convert a single FLAC to M4A. Returns (success: bool, error_msg: str)."""
+_ERROR_HINTS = (
+    "no such file", "invalid", "error", "unable", "could not", "cannot",
+    "out of range", "not found", "permission denied", "unsupported",
+)
+
+
+def _best_error_line(stderr_bytes: bytes) -> str:
+    """Pick the most explanatory line out of ffmpeg's stderr.
+
+    ffmpeg's final line is usually the generic "Conversion failed!" or
+    "Nothing was written into output file"; the real cause is above it.
+    """
+    lines = [ln.strip() for ln in stderr_bytes.decode("utf-8", errors="replace").splitlines()]
+    lines = [ln for ln in lines if ln]
+    if not lines:
+        return "unknown error"
+    for line in lines:
+        low = line.lower()
+        if any(h in low for h in _ERROR_HINTS) and "conversion failed" not in low:
+            return line[:300]
+    return lines[-1][:300]
+
+
+class ProcessRegistry:
+    """Thread-safe set of running ffmpeg processes, so Cancel can stop them all."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._procs: set = set()
+        self._closed = False
+
+    def add(self, proc) -> bool:
+        with self._lock:
+            if self._closed:
+                return False
+            self._procs.add(proc)
+            return True
+
+    def discard(self, proc):
+        with self._lock:
+            self._procs.discard(proc)
+
+    def terminate_all(self):
+        with self._lock:
+            self._closed = True
+            procs = list(self._procs)
+        for proc in procs:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    def reset(self):
+        with self._lock:
+            self._closed = False
+            self._procs.clear()
+
+
+def _remove_quietly(path: Path):
     try:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
+        path.unlink()
+    except OSError:
+        pass
+
+
+def run_job(job: Job, encoder_cfg: EncoderConfig, opts: ConvertOptions,
+            probes: ProbeCache, covers: CoverFinder,
+            cancel_event: threading.Event, registry: ProcessRegistry) -> tuple:
+    """Execute one Job. Returns (status, message) where status is
+    "ok", "skipped", "cancelled" or "failed"."""
+    if cancel_event.is_set():
+        return "cancelled", ""
+
+    if not job.source.exists():
+        return "failed", "source file not found"
+
+    if opts.skip_existing:
+        try:
+            if job.output.stat().st_size >= MIN_OUTPUT_BYTES:
+                return "skipped", "output already exists"
+        except OSError:
+            pass
+
+    try:
+        job.output.parent.mkdir(parents=True, exist_ok=True)
     except OSError as e:
-        return False, f"Cannot create output directory: {e}"
+        return "failed", f"cannot create output directory: {e}"
 
-    if not input_path.exists():
-        return False, f"Source file not found: {input_path}"
+    info = probes.get(job.source)
+    target_rate = compute_target_rate(info.sample_rate)
+    cover_kind, cover_path = resolve_cover(job.source, opts.cover_mode, info, covers)
 
-    cmd = build_ffmpeg_cmd(input_path, output_path, {}, encoder_cfg)
+    # A CUE sheet paired with the wrong audio file puts every offset past the
+    # end of the source. ffmpeg happily exits 0 and writes a header-only file,
+    # so catch it here rather than shipping silent tracks.
+    if job.start and info.duration and job.start >= info.duration - 0.05:
+        return "failed", (f"track starts at {job.start:.1f}s but the source is only "
+                          f"{info.duration:.1f}s long — CUE sheet does not match this file")
 
-    kwargs = {}
-    if sys.platform == "win32":
-        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    expected_duration = None
+    if job.end is not None and job.start is not None:
+        expected_duration = job.end - job.start
+    elif info.duration:
+        expected_duration = info.duration - (job.start or 0.0)
 
     try:
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            **kwargs,
+        cmd = build_ffmpeg_cmd(
+            job.source, job.output, job.metadata, encoder_cfg,
+            sample_rate=target_rate,
+            start=job.start, end=job.end,
+            cover_kind=cover_kind, cover_path=cover_path,
+            cover_codec=info.cover_codec,
+        )
+    except ValueError as e:
+        return "failed", str(e)
+
+    if cancel_event.is_set():
+        return "cancelled", ""
+
+    try:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            **_no_window_kwargs(),
         )
     except FileNotFoundError:
-        return False, "ffmpeg not found on PATH"
+        return "failed", "ffmpeg not found on PATH"
     except OSError as e:
-        return False, str(e)
+        return "failed", str(e)
 
-    if proc.returncode != 0:
-        stderr_lines = [
-            ln for ln in proc.stderr.decode("utf-8", errors="replace").splitlines()
-            if ln.strip()
-        ]
-        last_err = stderr_lines[-1] if stderr_lines else "unknown error"
-        return False, last_err
-
-    return True, ""
-
-
-def convert_cue_disc(
-    flac_path: Path,
-    cue_path: Path,
-    output_dir: Path,
-    encoder_cfg: EncoderConfig,
-    cancel_event: threading.Event,
-    current_proc_holder: list,
-    sample_rate: int = 44100,
-    progress_cb=None,
-) -> list:
-    """
-    Split a disc-image FLAC using its CUE sheet.
-    Returns list of (success: bool, error_msg: str, track_title: str).
-    progress_cb(track_index, total_tracks) is called before each track when set.
-    """
-    tracks = parse_cue(cue_path)
-    if not tracks:
-        return [(False, "CUE parse failed", "")]
+    if not registry.add(proc):
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        proc.wait()
+        _remove_quietly(job.output)
+        return "cancelled", ""
 
     try:
-        output_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as e:
-        return [(False, f"Cannot create output directory: {e}", "")]
+        _, stderr = proc.communicate()
+    finally:
+        registry.discard(proc)
 
-    kwargs = {}
-    if sys.platform == "win32":
-        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    if cancel_event.is_set():
+        _remove_quietly(job.output)
+        return "cancelled", ""
 
-    results = []
-    total_tracks = len(tracks)
-    for i, track in enumerate(tracks):
-        if cancel_event.is_set():
-            break
+    if proc.returncode != 0:
+        _remove_quietly(job.output)
+        return "failed", _best_error_line(stderr)
 
-        if progress_cb is not None:
-            progress_cb(i + 1, total_tracks)
+    # ffmpeg exits 0 in a few situations that still produce nothing usable —
+    # notably a start offset past the end of the source, which used to be
+    # reported as success while leaving a silent 257-byte file behind.
+    try:
+        size = job.output.stat().st_size
+    except OSError:
+        return "failed", "ffmpeg reported success but wrote no output file"
+    if size < MIN_OUTPUT_BYTES:
+        _remove_quietly(job.output)
+        return "failed", f"ffmpeg produced an empty file ({size} bytes)"
 
-        start = track["start_seconds"]
-        end = tracks[i + 1]["start_seconds"] if i + 1 < len(tracks) else None
+    # Verify the output actually contains the audio we asked for. A size check
+    # alone is not enough: a header-only MP4 is still ~800 bytes.
+    if expected_duration and expected_duration > 1.0:
+        actual = probe_duration(job.output)
+        if actual is not None and actual < min(expected_duration * 0.5,
+                                               expected_duration - 1.0):
+            _remove_quietly(job.output)
+            return "failed", (f"output is {actual:.1f}s but {expected_duration:.1f}s "
+                              f"were expected — source or CUE offsets look wrong")
 
-        title = track["title"] or f"Track {track['track_num']:02d}"
-        safe_title = _sanitize_filename(title)
-        out_name = f"{track['track_num']:02d} - {safe_title}.m4a"
-        output_path = output_dir / out_name
-
-        metadata = {
-            "title": track["title"],
-            "track": str(track["track_num"]),
-            "artist": track["performer"],
-            "album": track["album"],
-        }
-
-        cmd = build_ffmpeg_cmd(
-            flac_path, output_path, metadata, encoder_cfg,
-            sample_rate=sample_rate,
-            start=start, end=end,
-        )
-
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                **kwargs,
-            )
-            current_proc_holder.clear()
-            current_proc_holder.append(proc)
-            _, stderr = proc.communicate()
-            current_proc_holder.clear()
-        except FileNotFoundError:
-            results.append((False, "ffmpeg not found", title))
-            continue
-        except OSError as e:
-            results.append((False, str(e), title))
-            continue
-
-        if cancel_event.is_set():
-            break
-
-        if proc.returncode != 0:
-            stderr_lines = [
-                ln for ln in stderr.decode("utf-8", errors="replace").splitlines()
-                if ln.strip()
-            ]
-            last_err = stderr_lines[-1] if stderr_lines else "unknown error"
-            results.append((False, last_err, title))
-        else:
-            results.append((True, "", title))
-
-    return results
+    note = ""
+    if cover_kind == "external" and cover_path is not None:
+        note = f"cover: {cover_path.name}"
+    elif cover_kind == "embedded":
+        note = "cover: embedded"
+    return "ok", note
 
 
 # =============================================================================
-# SECTION 7: Conversion worker
+# SECTION 10: Conversion worker (parallel)
 # =============================================================================
+
+from concurrent.futures import ThreadPoolExecutor  # noqa: E402
+
+_STATUS_THROTTLE_S = 0.20
+
+
+def _post(msg_queue: queue.Queue, msg: dict, essential: bool = False):
+    """Put a message on the GUI queue without ever blocking forever.
+
+    The queue is bounded so a fast worker pool applies backpressure instead of
+    building an unbounded backlog of pending widget updates. Cosmetic messages
+    are dropped if the GUI cannot keep up; essential ones wait.
+    """
+    if essential:
+        while True:
+            try:
+                msg_queue.put(msg, timeout=0.5)
+                return
+            except queue.Full:
+                continue
+    try:
+        msg_queue.put(msg, timeout=0.25)
+    except queue.Full:
+        pass
+
 
 def conversion_worker(
     items: list,
-    source_roots: list,
     dest_root: Path,
     encoder_cfg: EncoderConfig,
+    opts: ConvertOptions,
     msg_queue: queue.Queue,
     cancel_event: threading.Event,
-    current_proc_holder: list,
+    registry: ProcessRegistry,
 ):
-    """
-    Runs in a background thread. Processes each item and posts messages
-    to msg_queue for the GUI to consume.
-    """
-    # Expand CUE disc images to get accurate total item count
-    expanded = []
-    for item in items:
-        if item["is_disc_image"] and item["cue_path"]:
-            tracks = parse_cue(item["cue_path"])
-            if tracks:
-                for t in tracks:
-                    expanded.append({
-                        "source_item": item,
-                        "track": t,
-                        "is_track": True,
-                        "cue_fallback": False,
-                    })
-            else:
-                # CUE parse failed; fall back to plain conversion
-                expanded.append({
-                    "source_item": item,
-                    "track": None,
-                    "is_track": False,
-                    "cue_fallback": True,
-                })
-        else:
-            expanded.append({
-                "source_item": item,
-                "track": None,
-                "is_track": False,
-                "cue_fallback": False,
-            })
+    """Runs in a background thread; drives a pool of ffmpeg processes."""
+    start_time = time.time()
+    probes = ProbeCache()
+    covers = CoverFinder()
 
-    total = len(expanded)
-    msg_queue.put({"type": "total", "total": total})
+    try:
+        jobs, group_sizes, warnings = plan_jobs(items, dest_root)
+    except Exception as e:  # planning must never take the app down
+        _post(msg_queue, {"type": "log", "level": "ERROR",
+                          "text": f"Could not plan the batch: {e}"}, essential=True)
+        _post(msg_queue, {"type": "done", "total": 0, "successes": 0, "skipped": 0,
+                          "failures": [], "elapsed": 0.0, "cancelled": False,
+                          "hwaccel": encoder_cfg.hwaccel_label}, essential=True)
+        return
 
+    for warn in warnings:
+        _post(msg_queue, {"type": "log", "level": "WARN", "text": warn}, essential=True)
+
+    total = len(jobs)
+    _post(msg_queue, {"type": "total", "total": total}, essential=True)
+    _post(msg_queue, {"type": "log", "level": "INFO",
+                      "text": f"{total} output file(s) planned · "
+                              f"{opts.workers} parallel encoder(s) · "
+                              f"cover art: {COVER_MODE_LABELS[opts.cover_mode]}"},
+          essential=True)
+
+    state_lock = threading.Lock()
     completed = 0
     successes = 0
+    skipped = 0
     failures = []
-    flat_warned = False
-    start_time = time.time()
-    all_source_paths = [it["source_item"]["path"] for it in expanded]
-    processed_disc_ids: set = set()
-    rate_cache: dict = {}  # Path -> (source_rate, target_rate)
+    group_progress = {iid: [0, 0] for iid in group_sizes}   # iid -> [done, ok]
+    group_last_post = {iid: 0.0 for iid in group_sizes}
+    last_progress_post = [0.0]
 
-    def resolve_rate(flac_path: Path):
-        if flac_path in rate_cache:
-            return rate_cache[flac_path]
-        src = probe_sample_rate(flac_path)
-        target = compute_target_rate(src)
-        rate_cache[flac_path] = (src, target)
-        src_label = f"{src} Hz" if src else "unknown"
-        msg_queue.put({
-            "type": "log", "level": "INFO",
-            "text": f"{flac_path.name}: source {src_label} → output {target} Hz",
-        })
-        return src, target
+    def on_result(job: Job, status: str, message: str):
+        nonlocal completed, successes, skipped
+        now = time.time()
+        with state_lock:
+            completed += 1
+            if status == "ok":
+                successes += 1
+            elif status == "skipped":
+                skipped += 1
+            elif status == "failed":
+                failures.append((job.label, message))
 
-    i = 0
-    while i < len(expanded):
+            done_now = completed
+            iid = job.iid
+            group_status = None
+            if iid in group_progress:
+                grp = group_progress[iid]
+                grp[0] += 1
+                if status in ("ok", "skipped"):
+                    grp[1] += 1
+                size = group_sizes[iid]
+                finished = grp[0] >= size
+                if finished:
+                    if cancel_event.is_set() and grp[1] < size:
+                        group_status = "Cancelled"
+                    elif grp[1] == size:
+                        group_status = "Done"
+                    elif grp[1] == 0:
+                        group_status = "Failed"
+                    else:
+                        group_status = f"Done ({grp[1]}/{size} OK)"
+                elif size > 1 and now - group_last_post[iid] >= _STATUS_THROTTLE_S:
+                    group_last_post[iid] = now
+                    group_status = f"Converting ({grp[0]}/{size})"
+
+            post_progress = (now - last_progress_post[0] >= 0.1) or done_now == total
+            if post_progress:
+                last_progress_post[0] = now
+
+        if status == "ok":
+            text = f"[OK] {job.label}" + (f"  ({message})" if message else "")
+            _post(msg_queue, {"type": "log", "level": "OK", "text": text})
+        elif status == "skipped":
+            _post(msg_queue, {"type": "log", "level": "WARN",
+                              "text": f"[SKIP] {job.label}: {message}"})
+        elif status == "failed":
+            _post(msg_queue, {"type": "log", "level": "ERROR",
+                              "text": f"[ERROR] {job.label}: {message}"}, essential=True)
+
+        if group_status:
+            # Interim "Converting (n/m)" ticks are cosmetic and may be dropped;
+            # the terminal status for a row must always land.
+            _post(msg_queue, {"type": "item_status", "iid": job.iid,
+                              "status": group_status},
+                  essential=not group_status.startswith("Converting"))
+        if post_progress:
+            _post(msg_queue, {"type": "progress", "completed": done_now, "total": total})
+            _post(msg_queue, {"type": "current", "text": job.label})
+
+    started_groups = set()
+
+    def worker(job: Job):
         if cancel_event.is_set():
-            break
-
-        entry = expanded[i]
-        item = entry["source_item"]
-        flac_path: Path = item["path"]
-        iid = item.get("iid")
-
-        # --- CUE disc image processing ---
-        if item["is_disc_image"] and item["cue_path"] and entry["is_track"]:
-            disc_id = id(item)
-            if disc_id in processed_disc_ids:
-                i += 1
-                continue
-            processed_disc_ids.add(disc_id)
-
-            disc_entries = [
-                e for e in expanded
-                if id(e["source_item"]) == disc_id and e["is_track"]
-            ]
-
-            base_out, flat = mirror_path(flac_path, all_source_paths, dest_root)
-            if flat and not flat_warned:
-                flat_warned = True
-                msg_queue.put({
-                    "type": "log", "level": "WARN",
-                    "text": "Files from multiple unrelated roots — using flat output (filenames only)",
-                })
-
-            disc_out_dir = base_out.parent / flac_path.stem
-            _, target_rate = resolve_rate(flac_path)
-
-            msg_queue.put({
-                "type": "log", "level": "INFO",
-                "text": f"Splitting disc image: {flac_path.name} ({len(disc_entries)} tracks)",
-            })
-            if iid:
-                msg_queue.put({"type": "item_status", "iid": iid, "status": "Converting…"})
-
-            def _disc_progress(n, total_tracks, _iid=iid):
-                if _iid:
-                    msg_queue.put({
-                        "type": "item_status", "iid": _iid,
-                        "status": f"Converting ({n}/{total_tracks})",
-                    })
-
-            track_results = convert_cue_disc(
-                flac_path, item["cue_path"], disc_out_dir,
-                encoder_cfg, cancel_event, current_proc_holder,
-                sample_rate=target_rate,
-                progress_cb=_disc_progress,
-            )
-
-            disc_ok = 0
-            disc_total = len(track_results)
-            for ok, err_msg, track_title in track_results:
-                display = f"{flac_path.name} → {track_title}"
-                msg_queue.put({"type": "current", "text": display})
-                completed += 1
-                if ok:
-                    successes += 1
-                    disc_ok += 1
-                    msg_queue.put({"type": "log", "level": "OK", "text": f"[OK] {track_title}"})
-                else:
-                    failures.append((display, err_msg))
-                    msg_queue.put({
-                        "type": "log", "level": "ERROR",
-                        "text": f"[ERROR] {track_title}: {err_msg}",
-                    })
-                msg_queue.put({"type": "progress", "completed": completed, "total": total})
-
-            if iid:
-                if cancel_event.is_set():
-                    final_status = "Cancelled"
-                elif disc_ok == disc_total and disc_total > 0:
-                    final_status = "Done"
-                elif disc_ok == 0:
-                    final_status = "Failed"
-                else:
-                    final_status = f"Done ({disc_ok}/{disc_total} OK)"
-                msg_queue.put({"type": "item_status", "iid": iid, "status": final_status})
-
-            i += len(disc_entries)
-            continue
-
-        # --- Regular FLAC or CUE fallback ---
-        if entry["cue_fallback"]:
-            msg_queue.put({
-                "type": "log", "level": "WARN",
-                "text": f"CUE parse failed for {flac_path.name} — converting as plain FLAC",
-            })
-
-        base_out, flat = mirror_path(flac_path, all_source_paths, dest_root)
-        if flat and not flat_warned:
-            flat_warned = True
-            msg_queue.put({
-                "type": "log", "level": "WARN",
-                "text": "Files from multiple unrelated roots — using flat output",
-            })
-
-        output_path = base_out.parent / (flac_path.stem + ".m4a")
-        display = str(flac_path)
-
-        msg_queue.put({"type": "current", "text": display})
-        msg_queue.put({"type": "log", "level": "INFO", "text": f"Converting: {flac_path.name}"})
-        if iid:
-            msg_queue.put({"type": "item_status", "iid": iid, "status": "Converting…"})
-
-        # Ensure output dir exists
+            return job, "cancelled", ""
+        if job.iid is not None:
+            with state_lock:
+                first = job.iid not in started_groups
+                if first:
+                    started_groups.add(job.iid)
+            if first:
+                _post(msg_queue, {"type": "item_status", "iid": job.iid,
+                                  "status": "Converting…"})
         try:
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as e:
-            completed += 1
-            err = f"Cannot create output directory: {e}"
-            failures.append((display, err))
-            msg_queue.put({"type": "log", "level": "ERROR", "text": f"[ERROR] {flac_path.name}: {err}"})
-            msg_queue.put({"type": "progress", "completed": completed, "total": total})
-            if iid:
-                msg_queue.put({"type": "item_status", "iid": iid, "status": "Failed"})
-            i += 1
-            continue
+            return (job, *run_job(job, encoder_cfg, opts, probes, covers,
+                                  cancel_event, registry))
+        except Exception as e:   # one bad file must not kill the batch
+            return job, "failed", f"internal error: {e!r}"
 
-        if not flac_path.exists():
-            completed += 1
-            err = "Source file not found"
-            failures.append((display, err))
-            msg_queue.put({"type": "log", "level": "ERROR", "text": f"[ERROR] {flac_path.name}: {err}"})
-            msg_queue.put({"type": "progress", "completed": completed, "total": total})
-            if iid:
-                msg_queue.put({"type": "item_status", "iid": iid, "status": "Failed"})
-            i += 1
-            continue
+    if total:
+        with ThreadPoolExecutor(max_workers=opts.workers,
+                                thread_name_prefix="flac2m4a") as pool:
+            for job, status, message in pool.map(worker, jobs):
+                on_result(job, status, message)
 
-        _, target_rate = resolve_rate(flac_path)
-        cmd = build_ffmpeg_cmd(flac_path, output_path, {}, encoder_cfg, sample_rate=target_rate)
-
-        kwargs = {}
-        if sys.platform == "win32":
-            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                **kwargs,
-            )
-            current_proc_holder.clear()
-            current_proc_holder.append(proc)
-            _, stderr = proc.communicate()
-            current_proc_holder.clear()
-        except FileNotFoundError:
-            completed += 1
-            err = "ffmpeg not found on PATH"
-            failures.append((display, err))
-            msg_queue.put({"type": "log", "level": "ERROR", "text": f"[ERROR] {flac_path.name}: {err}"})
-            msg_queue.put({"type": "progress", "completed": completed, "total": total})
-            if iid:
-                msg_queue.put({"type": "item_status", "iid": iid, "status": "Failed"})
-            i += 1
-            continue
-        except OSError as e:
-            completed += 1
-            failures.append((display, str(e)))
-            msg_queue.put({"type": "log", "level": "ERROR", "text": f"[ERROR] {flac_path.name}: {e}"})
-            msg_queue.put({"type": "progress", "completed": completed, "total": total})
-            if iid:
-                msg_queue.put({"type": "item_status", "iid": iid, "status": "Failed"})
-            i += 1
-            continue
-
-        completed += 1
-        if cancel_event.is_set():
-            if iid:
-                msg_queue.put({"type": "item_status", "iid": iid, "status": "Cancelled"})
-        elif proc.returncode == 0:
-            successes += 1
-            msg_queue.put({"type": "log", "level": "OK", "text": f"[OK] {flac_path.name}"})
-            if iid:
-                msg_queue.put({"type": "item_status", "iid": iid, "status": "Done"})
-        else:
-            stderr_lines = [
-                ln for ln in stderr.decode("utf-8", errors="replace").splitlines()
-                if ln.strip()
-            ]
-            last_err = stderr_lines[-1] if stderr_lines else "unknown error"
-            failures.append((display, last_err))
-            msg_queue.put({
-                "type": "log", "level": "ERROR",
-                "text": f"[ERROR] {flac_path.name}: {last_err}",
-            })
-            if iid:
-                msg_queue.put({"type": "item_status", "iid": iid, "status": "Failed"})
-
-        msg_queue.put({"type": "progress", "completed": completed, "total": total})
-        i += 1
-
-    elapsed = time.time() - start_time
-    msg_queue.put({
+    _post(msg_queue, {
         "type": "done",
         "total": total,
         "successes": successes,
+        "skipped": skipped,
         "failures": failures,
-        "elapsed": elapsed,
+        "elapsed": time.time() - start_time,
         "cancelled": cancel_event.is_set(),
         "hwaccel": encoder_cfg.hwaccel_label,
-    })
+    }, essential=True)
 
 
 # =============================================================================
-# SECTION 8: GUI class
+# SECTION 11: GUI
 # =============================================================================
+
+from collections import deque  # noqa: E402
+
 
 def _truncate_middle(text: str, max_len: int = 80) -> str:
+    if max_len < 5:
+        return text[:max_len]
     if len(text) <= max_len:
         return text
-    half = (max_len - 3) // 2
-    return text[:half] + "…" + text[-half:]
+    half = (max_len - 1) // 2
+    return text[:half] + "…" + text[-(max_len - 1 - half):]
 
 
 class FlacConverterApp(_TkBase):
@@ -879,21 +1323,32 @@ class FlacConverterApp(_TkBase):
 
         self.encoder_cfg = encoder_cfg
         self.queued_files: list = []
+        self._queued_keys: set = set()
         self.dest_root: Optional[Path] = None
-        self._msg_queue: queue.Queue = queue.Queue()
+        self._msg_queue: queue.Queue = queue.Queue(maxsize=MSG_QUEUE_MAXSIZE)
         self._cancel_event = threading.Event()
-        self._current_proc: list = []
+        self._scan_cancel = threading.Event()
+        self._registry = ProcessRegistry()
         self._worker_thread: Optional[threading.Thread] = None
         self._converting = False
+        self._scanning = False
         self._total_items = 0
         self._iid_seq = 0
+        self._log_history = deque(maxlen=200_000)
+        self._log_line_count = 0
+        self._closing = False
 
-        self.title(APP_NAME)
-        self.minsize(760, 720)
+        self.title(f"{APP_NAME} {VERSION}")
+        self.minsize(820, 760)
         self.configure(bg=BG_DARK)
+
+        self._cover_mode = tk.StringVar(value=COVER_MODE_LABELS["embedded_first"])
+        self._workers_var = tk.IntVar(value=default_worker_count())
+        self._skip_existing = tk.BooleanVar(value=False)
 
         self._build_styles()
         self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._poll_queue()
 
         if _DND_AVAILABLE:
@@ -901,6 +1356,11 @@ class FlacConverterApp(_TkBase):
 
         if not encoder_cfg.ffmpeg_available:
             self.after(200, self._show_ffmpeg_error)
+        elif not encoder_cfg.ffprobe_available:
+            self.after(200, lambda: self._log(
+                "WARN",
+                "ffprobe not found — sample-rate detection and embedded cover "
+                "detection are disabled; output will default to 44.1 kHz."))
 
     # ------------------------------------------------------------------
     def _build_styles(self):
@@ -915,14 +1375,14 @@ class FlacConverterApp(_TkBase):
         style.configure("Secondary.TLabel", background=BG_DARK, foreground=TEXT_SECONDARY)
         style.configure("Header.TLabel", background=BG_SURFACE, foreground=TEXT_PRIMARY,
                         font=("", 14, "bold"))
-        style.configure("EncoderStatus.TLabel", background=BG_SURFACE, foreground=TEXT_SECONDARY,
-                        font=("", 9))
+        style.configure("EncoderStatus.TLabel", background=BG_SURFACE,
+                        foreground=TEXT_SECONDARY, font=("", 9))
 
         style.configure("TButton", background=BG_SURFACE, foreground=TEXT_PRIMARY,
                         borderwidth=1, relief="flat", padding=(8, 4))
         style.map("TButton",
                   background=[("active", "#333333"), ("pressed", "#2a2a2a")],
-                  foreground=[("active", TEXT_PRIMARY)])
+                  foreground=[("active", TEXT_PRIMARY), ("disabled", "#666666")])
 
         style.configure("Accent.TButton", background=ACCENT, foreground="#ffffff",
                         borderwidth=0, relief="flat", padding=(14, 6), font=("", 10, "bold"))
@@ -935,142 +1395,120 @@ class FlacConverterApp(_TkBase):
         style.map("Cancel.TButton",
                   background=[("active", "#555555"), ("disabled", "#333333")])
 
-        style.configure("TProgressbar",
-                        background=ACCENT,
-                        troughcolor=BG_SURFACE,
-                        borderwidth=0,
-                        thickness=8)
-
+        style.configure("TProgressbar", background=ACCENT, troughcolor=BG_SURFACE,
+                        borderwidth=0, thickness=8)
         style.configure("TSeparator", background=BORDER)
+        style.configure("TCheckbutton", background=BG_DARK, foreground=TEXT_PRIMARY)
+        style.map("TCheckbutton", background=[("active", BG_DARK)])
+        style.configure("TCombobox", fieldbackground=BG_SURFACE, background=BG_SURFACE,
+                        foreground=TEXT_PRIMARY, arrowcolor=TEXT_PRIMARY)
+        style.configure("TSpinbox", fieldbackground=BG_SURFACE, background=BG_SURFACE,
+                        foreground=TEXT_PRIMARY, arrowcolor=TEXT_PRIMARY)
 
-        style.configure("Queue.Treeview",
-                        background=BG_SURFACE,
-                        foreground=TEXT_PRIMARY,
-                        fieldbackground=BG_SURFACE,
-                        borderwidth=0,
-                        rowheight=22)
-        style.configure("Queue.Treeview.Heading",
-                        background="#2a2a2a",
-                        foreground=TEXT_PRIMARY,
-                        borderwidth=0,
-                        relief="flat",
+        style.configure("Queue.Treeview", background=BG_SURFACE, foreground=TEXT_PRIMARY,
+                        fieldbackground=BG_SURFACE, borderwidth=0, rowheight=22)
+        style.configure("Queue.Treeview.Heading", background="#2a2a2a",
+                        foreground=TEXT_PRIMARY, borderwidth=0, relief="flat",
                         padding=(6, 4))
         style.map("Queue.Treeview",
-                  background=[("selected", ACCENT)],
-                  foreground=[("selected", "#ffffff")])
-        style.map("Queue.Treeview.Heading",
-                  background=[("active", "#333333")])
+                  background=[("selected", ACCENT)], foreground=[("selected", "#ffffff")])
+        style.map("Queue.Treeview.Heading", background=[("active", "#333333")])
 
     # ------------------------------------------------------------------
     def _build_ui(self):
         self.columnconfigure(0, weight=1)
-
-        # Row weights: queue and log split the extra vertical space
-        for r in range(11):
+        for r in range(12):
             self.rowconfigure(r, weight=0)
-        self._queue_row = 3
-        self._log_row = 9
-        self.rowconfigure(self._queue_row, weight=2)  # queue (larger)
-        self.rowconfigure(self._log_row, weight=1)    # log
+        self.rowconfigure(4, weight=2)   # queue
+        self.rowconfigure(11, weight=1)  # log
 
         row = 0
-
-        # --- Header ---
         header = ttk.Frame(self, style="Surface.TFrame", padding=(14, 10))
         header.grid(row=row, column=0, sticky="ew")
         header.columnconfigure(1, weight=1)
-
-        ttk.Label(header, text=APP_NAME, style="Header.TLabel").grid(
-            row=0, column=0, sticky="w")
-
-        self._encoder_label = ttk.Label(
-            header, text=self.encoder_cfg.status_label, style="EncoderStatus.TLabel"
-        )
+        ttk.Label(header, text=APP_NAME, style="Header.TLabel").grid(row=0, column=0, sticky="w")
+        self._encoder_label = ttk.Label(header, text=self.encoder_cfg.status_label,
+                                        style="EncoderStatus.TLabel")
         self._encoder_label.grid(row=0, column=2, sticky="e")
-
         if not self.encoder_cfg.ffmpeg_available:
-            link_lbl = tk.Label(
-                header,
-                text="https://ffmpeg.org/download.html",
-                fg="#4a9eff",
-                bg=BG_SURFACE,
-                cursor="hand2",
-                font=("", 9, "underline"),
-            )
-            link_lbl.grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+            tk.Label(header, text="https://ffmpeg.org/download.html", fg="#4a9eff",
+                     bg=BG_SURFACE, cursor="hand2", font=("", 9, "underline")).grid(
+                row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
         row += 1
 
         ttk.Separator(self, orient="horizontal").grid(row=row, column=0, sticky="ew")
         row += 1
 
-        # --- Input section ---
+        # --- Input buttons ---
         inp = ttk.Frame(self, padding=(14, 10))
         inp.grid(row=row, column=0, sticky="ew")
-
         self._add_files_btn = ttk.Button(inp, text="Add Files", command=self._add_files)
         self._add_files_btn.pack(side="left", padx=(0, 6))
-
         self._add_folders_btn = ttk.Button(inp, text="Add Folders", command=self._add_folders)
         self._add_folders_btn.pack(side="left", padx=(0, 6))
-
         self._remove_btn = ttk.Button(inp, text="Remove Selected", command=self._remove_selected)
         self._remove_btn.pack(side="left", padx=(0, 6))
-
         self._clear_btn = ttk.Button(inp, text="Clear", command=self._clear_queue)
         self._clear_btn.pack(side="left", padx=(0, 14))
-
         self._count_label = ttk.Label(inp, text="0 files queued", foreground=TEXT_SECONDARY)
         self._count_label.pack(side="left")
-
         if _DND_AVAILABLE:
             ttk.Label(inp, text="·  drop files or folders here",
                       foreground=TEXT_SECONDARY).pack(side="right")
         row += 1
 
-        # --- Queue Treeview ---
-        queue_frame = ttk.Frame(self, padding=(14, 0))
+        # --- Options ---
+        opt = ttk.Frame(self, padding=(14, 0))
+        opt.grid(row=row, column=0, sticky="ew")
+        ttk.Label(opt, text="Cover art:", foreground=TEXT_SECONDARY).pack(side="left")
+        self._cover_combo = ttk.Combobox(
+            opt, textvariable=self._cover_mode, state="readonly", width=26,
+            values=[COVER_MODE_LABELS[k] for k in COVER_MODE_ORDER],
+        )
+        self._cover_combo.pack(side="left", padx=(6, 16))
+        ttk.Label(opt, text="Parallel encoders:", foreground=TEXT_SECONDARY).pack(side="left")
+        self._workers_spin = ttk.Spinbox(opt, from_=1, to=32, width=4,
+                                         textvariable=self._workers_var)
+        self._workers_spin.pack(side="left", padx=(6, 16))
+        self._skip_check = ttk.Checkbutton(opt, text="Skip files already converted",
+                                           variable=self._skip_existing)
+        self._skip_check.pack(side="left")
+        row += 1
+
+        # --- Queue ---
+        queue_frame = ttk.Frame(self, padding=(14, 8))
         queue_frame.grid(row=row, column=0, sticky="nsew")
         queue_frame.rowconfigure(0, weight=1)
         queue_frame.columnconfigure(0, weight=1)
-
         self._queue_tree = ttk.Treeview(
-            queue_frame,
-            columns=("type", "status"),
-            show="tree headings",
-            selectmode="extended",
-            style="Queue.Treeview",
-            height=8,
-        )
+            queue_frame, columns=("type", "status"), show="tree headings",
+            selectmode="extended", style="Queue.Treeview", height=8)
         self._queue_tree.heading("#0", text="File")
         self._queue_tree.heading("type", text="Type")
         self._queue_tree.heading("status", text="Status")
         self._queue_tree.column("#0", width=420, anchor="w", stretch=True)
-        self._queue_tree.column("type", width=110, anchor="w", stretch=False)
+        self._queue_tree.column("type", width=130, anchor="w", stretch=False)
         self._queue_tree.column("status", width=170, anchor="w", stretch=False)
         self._queue_tree.grid(row=0, column=0, sticky="nsew")
-
         q_scroll_y = ttk.Scrollbar(queue_frame, orient="vertical",
                                    command=self._queue_tree.yview)
         q_scroll_y.grid(row=0, column=1, sticky="ns")
         self._queue_tree.configure(yscrollcommand=q_scroll_y.set)
-
         self._queue_tree.tag_configure("ok", foreground=COLOR_OK)
         self._queue_tree.tag_configure("error", foreground=COLOR_ERROR)
         self._queue_tree.tag_configure("converting", foreground=ACCENT)
         self._queue_tree.tag_configure("cancelled", foreground=COLOR_WARN)
-
         self._queue_tree.bind("<Delete>", self._remove_selected)
         self._queue_tree.bind("<BackSpace>", self._remove_selected)
         row += 1
 
-        ttk.Separator(self, orient="horizontal").grid(row=row, column=0, sticky="ew", pady=(8, 0))
+        ttk.Separator(self, orient="horizontal").grid(row=row, column=0, sticky="ew")
         row += 1
 
-        # --- Output section ---
+        # --- Output folder ---
         out_frame = ttk.Frame(self, padding=(14, 6))
         out_frame.grid(row=row, column=0, sticky="ew")
         out_frame.columnconfigure(1, weight=1)
-
         ttk.Button(out_frame, text="Choose Output Folder",
                    command=self._choose_output).grid(row=0, column=0, sticky="w", padx=(0, 10))
         self._dest_label = ttk.Label(out_frame, text="(no folder selected)",
@@ -1078,97 +1516,71 @@ class FlacConverterApp(_TkBase):
         self._dest_label.grid(row=0, column=1, sticky="w")
         row += 1
 
-        # --- Control bar ---
+        # --- Controls ---
         ctrl = ttk.Frame(self, padding=(14, 8))
         ctrl.grid(row=row, column=0, sticky="ew")
-
         self._convert_btn = ttk.Button(
-            ctrl, text="Convert", style="Accent.TButton",
-            command=self._start_conversion,
-            state="disabled" if not self.encoder_cfg.ffmpeg_available else "normal",
-        )
+            ctrl, text="Convert", style="Accent.TButton", command=self._start_conversion,
+            state="disabled" if not self.encoder_cfg.ffmpeg_available else "normal")
         self._convert_btn.pack(side="left", padx=(0, 8))
-
-        self._cancel_btn = ttk.Button(
-            ctrl, text="Cancel", style="Cancel.TButton",
-            command=self._cancel_conversion,
-            state="disabled",
-        )
-        self._cancel_btn.pack(side="left")
+        self._cancel_btn = ttk.Button(ctrl, text="Cancel", style="Cancel.TButton",
+                                      command=self._cancel_conversion, state="disabled")
+        self._cancel_btn.pack(side="left", padx=(0, 8))
+        self._save_log_btn = ttk.Button(ctrl, text="Save Log…", command=self._save_log)
+        self._save_log_btn.pack(side="left")
         row += 1
 
-        # --- Progress section ---
+        # --- Progress ---
         prog_frame = ttk.Frame(self, padding=(14, 6))
         prog_frame.grid(row=row, column=0, sticky="ew")
         prog_frame.columnconfigure(0, weight=1)
-
-        self._current_label = ttk.Label(
-            prog_frame, text="", foreground=TEXT_SECONDARY, font=("", 9)
-        )
+        self._current_label = ttk.Label(prog_frame, text="", foreground=TEXT_SECONDARY,
+                                        font=("", 9))
         self._current_label.grid(row=0, column=0, columnspan=2, sticky="w")
-
         self._progress_var = tk.DoubleVar(value=0)
-        self._progress_bar = ttk.Progressbar(
-            prog_frame, variable=self._progress_var, maximum=100
-        )
+        self._progress_bar = ttk.Progressbar(prog_frame, variable=self._progress_var,
+                                             maximum=100)
         self._progress_bar.grid(row=1, column=0, sticky="ew", pady=(4, 0))
-
-        self._pct_label = ttk.Label(
-            prog_frame, text="0%", foreground=TEXT_SECONDARY, font=("", 9)
-        )
+        self._pct_label = ttk.Label(prog_frame, text="0%", foreground=TEXT_SECONDARY,
+                                    font=("", 9))
         self._pct_label.grid(row=1, column=1, sticky="e", padx=(8, 0), pady=(4, 0))
         row += 1
 
         ttk.Separator(self, orient="horizontal").grid(row=row, column=0, sticky="ew")
         row += 1
+        row += 1  # keep the log on the weighted row
 
-        # --- Log section ---
+        # --- Log ---
         log_frame = ttk.Frame(self, padding=(14, 8))
         log_frame.grid(row=row, column=0, sticky="nsew")
         log_frame.rowconfigure(0, weight=1)
         log_frame.columnconfigure(0, weight=1)
-
         if sys.platform == "win32":
-            mono_font = ("Courier New", 9)
+            mono_font = ("Consolas", 9)
         elif sys.platform == "darwin":
             mono_font = ("Menlo", 10)
         else:
             mono_font = ("Monospace", 9)
-
         self._log_text = tk.Text(
-            log_frame,
-            bg=BG_SURFACE,
-            fg=TEXT_PRIMARY,
-            font=mono_font,
-            state="disabled",
-            wrap="none",
-            height=15,
-            relief="flat",
-            borderwidth=0,
-            insertbackground=TEXT_PRIMARY,
-            selectbackground="#3a3a5a",
-        )
+            log_frame, bg=BG_SURFACE, fg=TEXT_PRIMARY, font=mono_font, state="disabled",
+            wrap="none", height=14, relief="flat", borderwidth=0,
+            insertbackground=TEXT_PRIMARY, selectbackground="#3a3a5a")
         self._log_text.grid(row=0, column=0, sticky="nsew")
-
         log_scroll_y = ttk.Scrollbar(log_frame, orient="vertical",
                                      command=self._log_text.yview)
         log_scroll_y.grid(row=0, column=1, sticky="ns")
         self._log_text.configure(yscrollcommand=log_scroll_y.set)
-
         log_scroll_x = ttk.Scrollbar(log_frame, orient="horizontal",
                                      command=self._log_text.xview)
         log_scroll_x.grid(row=1, column=0, sticky="ew")
         self._log_text.configure(xscrollcommand=log_scroll_x.set)
 
-        # Log color tags
         self._log_text.tag_configure("OK", foreground=COLOR_OK)
         self._log_text.tag_configure("WARN", foreground=COLOR_WARN)
         self._log_text.tag_configure("ERROR", foreground=COLOR_ERROR)
         self._log_text.tag_configure("INFO", foreground=TEXT_PRIMARY)
-        self._log_text.tag_configure(
-            "SUMMARY_HDR", foreground=ACCENT,
-            font=(mono_font[0], mono_font[1], "bold"),
-        )
+        self._log_text.tag_configure("SUMMARY_HDR", foreground=ACCENT,
+                                     font=(mono_font[0], mono_font[1], "bold"))
         self._log_text.tag_configure("SUMMARY_OK", foreground=COLOR_OK)
         self._log_text.tag_configure("SUMMARY_FAIL", foreground=COLOR_ERROR)
         self._log_text.tag_configure("SUMMARY_INFO", foreground=TEXT_PRIMARY)
@@ -1182,102 +1594,147 @@ class FlacConverterApp(_TkBase):
             "Download: https://ffmpeg.org/download.html",
         )
 
+    def _cover_mode_key(self) -> str:
+        label = self._cover_mode.get()
+        for key, value in COVER_MODE_LABELS.items():
+            if value == label:
+                return key
+        return "embedded_first"
+
+    # ------------------------------------------------------------------
+    # Queue management
     # ------------------------------------------------------------------
     def _add_files(self):
-        if self._converting:
+        if self._busy():
             return
         if sys.platform == "darwin":
             filetypes = [("FLAC audio", "*.flac")]
         else:
             filetypes = [("FLAC files", "*.flac *.FLAC"), ("All files", "*.*")]
-
-        paths = filedialog.askopenfilenames(
-            title="Select FLAC files",
-            filetypes=filetypes,
-        )
+        paths = filedialog.askopenfilenames(title="Select FLAC files", filetypes=filetypes)
         if not paths:
             return
         self._enqueue([Path(p) for p in paths])
 
     def _add_folders(self):
-        if self._converting:
+        if self._busy():
             return
         folder = filedialog.askdirectory(title="Select folder to scan for FLAC files")
         if not folder:
             return
-        found = scan_folder(Path(folder))
-        if not found:
-            messagebox.showinfo("No FLAC Files", "No *.flac files found in the selected folder.")
-            return
-        self._enqueue(found)
+        self._start_scan([Path(folder)])
+
+    def _start_scan(self, folders: list):
+        """Walk folders on a background thread.
+
+        Scanning a large library on the Tk thread froze the window for as long
+        as the walk took, with no feedback and no way out.
+        """
+        self._scanning = True
+        self._scan_cancel.clear()
+        self._set_inputs_enabled(False)
+        self._convert_btn.configure(state="disabled")
+        self._cancel_btn.configure(state="normal")
+        self._current_label.configure(text="Scanning…")
+
+        def run():
+            found = []
+            for folder in folders:
+                if self._scan_cancel.is_set():
+                    break
+                found.extend(scan_folder(
+                    folder, self._scan_cancel,
+                    progress_cb=lambda n, d: _post(self._msg_queue, {
+                        "type": "scan_progress", "count": len(found) + n, "dir": d}),
+                ))
+            _post(self._msg_queue,
+                  {"type": "scan_done", "paths": found,
+                   "cancelled": self._scan_cancel.is_set()},
+                  essential=True)
+
+        threading.Thread(target=run, daemon=True, name="flac2m4a-scan").start()
+
+    def _busy(self) -> bool:
+        return self._converting or self._scanning
 
     def _next_iid(self) -> str:
         self._iid_seq += 1
         return f"q{self._iid_seq}"
 
+    @staticmethod
+    def _dedupe_key(path: Path) -> str:
+        try:
+            resolved = str(path.resolve())
+        except OSError:
+            resolved = str(path)
+        return resolved.lower() if sys.platform in ("win32", "darwin") else resolved
+
     def _enqueue(self, new_paths: list):
-        existing = {item["path"] for item in self.queued_files}
+        """Add files to the queue. Batched so a 10 000-file drop stays responsive."""
+        added = 0
+        rows = []
         for p in new_paths:
-            if p in existing:
+            key = self._dedupe_key(p)
+            if key in self._queued_keys:
                 continue
-            cue = p.with_suffix(".cue")
-            is_disc = cue.exists()
+            cue = find_cue_for(p)
             iid = self._next_iid()
-            entry = {
-                "iid": iid,
-                "path": p,
-                "cue_path": cue if is_disc else None,
-                "is_disc_image": is_disc,
-            }
-            self.queued_files.append(entry)
-            existing.add(p)
-            self._queue_tree.insert(
-                "", "end", iid=iid,
-                text=p.name,
-                values=("Disc image + CUE" if is_disc else "FLAC", "Queued"),
-            )
+            self.queued_files.append({
+                "iid": iid, "path": p, "cue_path": cue, "is_disc_image": cue is not None,
+            })
+            self._queued_keys.add(key)
+            rows.append((iid, p.name, "Disc image + CUE" if cue else "FLAC"))
+            added += 1
+
+        for iid, name, kind in rows:
+            self._queue_tree.insert("", "end", iid=iid, text=name,
+                                    values=(kind, "Queued"))
         self._update_count()
+        if added:
+            self._log("INFO", f"Added {added} file(s) to the queue.")
 
     def _clear_queue(self):
-        if self._converting:
+        if self._busy():
             return
         self.queued_files.clear()
-        for iid in self._queue_tree.get_children():
-            self._queue_tree.delete(iid)
+        self._queued_keys.clear()
+        self._queue_tree.delete(*self._queue_tree.get_children())
         self._update_count()
 
     def _remove_selected(self, event=None):
-        if self._converting:
+        if self._busy():
             return
         selected = self._queue_tree.selection()
         if not selected:
             return
         sel_set = set(selected)
-        for iid in selected:
-            if self._queue_tree.exists(iid):
-                self._queue_tree.delete(iid)
-        self.queued_files = [f for f in self.queued_files if f["iid"] not in sel_set]
+        self._queue_tree.delete(*[i for i in selected if self._queue_tree.exists(i)])
+        kept = []
+        for f in self.queued_files:
+            if f["iid"] in sel_set:
+                self._queued_keys.discard(self._dedupe_key(f["path"]))
+            else:
+                kept.append(f)
+        self.queued_files = kept
         self._update_count()
 
     def _update_count(self):
         n = len(self.queued_files)
         disc = sum(1 for f in self.queued_files if f["is_disc_image"])
+        label = f"{n} file{'s' if n != 1 else ''} queued"
         if disc:
-            label = (
-                f"{n} file{'s' if n != 1 else ''} queued "
-                f"({disc} disc image{'s' if disc != 1 else ''} with CUE)"
-            )
-        else:
-            label = f"{n} file{'s' if n != 1 else ''} queued"
+            label += f" ({disc} disc image{'s' if disc != 1 else ''} with CUE)"
         self._count_label.configure(text=label)
 
-    # ------------------------------------------------------------------
     def _set_inputs_enabled(self, enabled: bool):
         state = "normal" if enabled else "disabled"
-        for btn in (self._add_files_btn, self._add_folders_btn,
-                    self._remove_btn, self._clear_btn):
-            btn.configure(state=state)
+        for widget in (self._add_files_btn, self._add_folders_btn, self._remove_btn,
+                       self._clear_btn, self._workers_spin, self._skip_check):
+            widget.configure(state=state)
+        self._cover_combo.configure(state="readonly" if enabled else "disabled")
 
+    # ------------------------------------------------------------------
+    # Drag and drop
     # ------------------------------------------------------------------
     def _register_drop_targets(self):
         try:
@@ -1289,18 +1746,20 @@ class FlacConverterApp(_TkBase):
             pass
 
     def _on_drop(self, event):
-        if self._converting:
+        if self._busy():
             return "break"
-        paths = self._parse_drop_data(event.data)
-        flac_paths: list = []
-        for raw in paths:
+        raw_paths = self._parse_drop_data(event.data)
+        folders, files = [], []
+        for raw in raw_paths:
             p = Path(raw)
             if p.is_dir():
-                flac_paths.extend(scan_folder(p))
-            elif p.is_file() and p.suffix.lower() == ".flac":
-                flac_paths.append(p)
-        if flac_paths:
-            self._enqueue(flac_paths)
+                folders.append(p)
+            elif p.is_file() and p.suffix.lower() in SOURCE_EXTENSIONS:
+                files.append(p)
+        if files:
+            self._enqueue(files)
+        if folders:
+            self._start_scan(folders)
         return "break"
 
     @staticmethod
@@ -1308,8 +1767,7 @@ class FlacConverterApp(_TkBase):
         """Parse the space-separated path list from a Tk DnD drop event.
         Paths containing spaces are wrapped in braces by tkdnd."""
         paths = []
-        i = 0
-        n = len(data)
+        i, n = 0, len(data)
         while i < n:
             while i < n and data[i].isspace():
                 i += 1
@@ -1337,7 +1795,11 @@ class FlacConverterApp(_TkBase):
             self._dest_label.configure(text=str(self.dest_root), foreground=TEXT_PRIMARY)
 
     # ------------------------------------------------------------------
+    # Conversion lifecycle
+    # ------------------------------------------------------------------
     def _start_conversion(self):
+        if self._busy():
+            return
         if not self.queued_files:
             messagebox.showwarning("No Files", "Add some FLAC files to the queue first.")
             return
@@ -1345,96 +1807,142 @@ class FlacConverterApp(_TkBase):
             messagebox.showwarning("No Output Folder", "Please choose an output folder first.")
             return
 
+        try:
+            workers = max(1, min(32, int(self._workers_var.get())))
+        except (tk.TclError, ValueError):
+            workers = default_worker_count()
+        self._workers_var.set(workers)
+
+        opts = ConvertOptions(
+            cover_mode=self._cover_mode_key(),
+            workers=workers,
+            skip_existing=bool(self._skip_existing.get()),
+        )
+
         self._converting = True
         self._cancel_event.clear()
-        self._current_proc.clear()
+        self._registry.reset()
         self._convert_btn.configure(state="disabled")
         self._cancel_btn.configure(state="normal")
         self._set_inputs_enabled(False)
         self._progress_var.set(0)
         self._pct_label.configure(text="0%")
-        self._current_label.configure(text="")
+        self._current_label.configure(text="Planning…")
 
-        # Reset queue row statuses for this run
         for f in self.queued_files:
             iid = f["iid"]
             if self._queue_tree.exists(iid):
                 self._queue_tree.set(iid, "status", "Queued")
                 self._queue_tree.item(iid, tags=())
 
-        # Clear any old summary from log
-        self._log_text.configure(state="normal")
-        self._log_text.delete("1.0", "end")
-        self._log_text.configure(state="disabled")
-
-        source_roots = [item["path"] for item in self.queued_files]
+        self._clear_log()
+        forget_cue_cache()
 
         self._worker_thread = threading.Thread(
             target=conversion_worker,
-            args=(
-                list(self.queued_files),
-                source_roots,
-                self.dest_root,
-                self.encoder_cfg,
-                self._msg_queue,
-                self._cancel_event,
-                self._current_proc,
-            ),
-            daemon=True,
+            args=(list(self.queued_files), self.dest_root, self.encoder_cfg, opts,
+                  self._msg_queue, self._cancel_event, self._registry),
+            daemon=True, name="flac2m4a-worker",
         )
         self._worker_thread.start()
 
     def _cancel_conversion(self):
+        if self._scanning:
+            self._scan_cancel.set()
+            self._current_label.configure(text="Stopping scan…")
+            return
         self._cancel_event.set()
         self._cancel_btn.configure(state="disabled")
-        if self._current_proc:
-            try:
-                self._current_proc[0].terminate()
-            except Exception:
-                pass
+        self._current_label.configure(text="Cancelling — stopping encoders…")
+        self._registry.terminate_all()
+
+    def _on_close(self):
+        if self._busy():
+            if not messagebox.askokcancel(
+                    "Quit", "A batch is still running. Stop it and quit?"):
+                return
+        self._closing = True
+        self._scan_cancel.set()
+        self._cancel_event.set()
+        self._registry.terminate_all()
+        # Give the pool a moment to reap its children so no ffmpeg is orphaned.
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._worker_thread.join(timeout=3.0)
+        self.destroy()
 
     # ------------------------------------------------------------------
+    # Message pump
+    # ------------------------------------------------------------------
     def _poll_queue(self):
+        """Drain the worker queue under a time budget.
+
+        Draining without a bound let a fast pool keep the Tk main loop inside
+        this callback indefinitely, which is what a frozen window looks like.
+        Log lines are batched into one widget write per tick instead of one
+        write (plus a scroll) per line.
+        """
+        deadline = time.monotonic() + POLL_BUDGET_SECONDS
+        pending_log = []
         try:
-            while True:
+            while time.monotonic() < deadline:
                 msg = self._msg_queue.get_nowait()
-                self._handle_msg(msg)
+                if msg["type"] == "log":
+                    pending_log.append((msg["level"], msg["text"]))
+                else:
+                    if pending_log:
+                        self._log_batch(pending_log)
+                        pending_log = []
+                    self._handle_msg(msg)
         except queue.Empty:
             pass
-        self.after(40, self._poll_queue)
+        if pending_log:
+            self._log_batch(pending_log)
+        if not self._closing:
+            self.after(POLL_INTERVAL_MS, self._poll_queue)
 
     def _handle_msg(self, msg: dict):
         t = msg["type"]
-
         if t == "total":
             self._total_items = msg["total"]
-
         elif t == "current":
-            self._current_label.configure(text=_truncate_middle(msg["text"], 90))
-
+            self._current_label.configure(text=_truncate_middle(msg["text"], 100))
         elif t == "progress":
-            total = msg["total"]
-            done = msg["completed"]
+            total, done = msg["total"], msg["completed"]
             pct = (done / total * 100) if total > 0 else 0
             self._progress_var.set(pct)
-            self._pct_label.configure(text=f"{pct:.0f}%")
-
-        elif t == "log":
-            self._log(msg["level"], msg["text"])
-
+            self._pct_label.configure(text=f"{pct:.0f}%  ({done}/{total})")
         elif t == "item_status":
             self._update_item_status(msg["iid"], msg["status"])
-
+        elif t == "scan_progress":
+            self._current_label.configure(
+                text=_truncate_middle(f"Scanning… {msg['count']} found  ·  {msg['dir']}", 100))
+        elif t == "scan_done":
+            self._on_scan_done(msg)
         elif t == "done":
             self._on_done(msg)
 
+    def _on_scan_done(self, msg: dict):
+        self._scanning = False
+        self._set_inputs_enabled(True)
+        self._cancel_btn.configure(state="disabled")
+        if self.encoder_cfg.ffmpeg_available:
+            self._convert_btn.configure(state="normal")
+        paths = msg["paths"]
+        self._current_label.configure(text="")
+        if msg.get("cancelled"):
+            self._log("WARN", f"Scan cancelled — {len(paths)} file(s) found so far.")
+        if not paths:
+            if not msg.get("cancelled"):
+                messagebox.showinfo("No FLAC Files",
+                                    "No *.flac files found in the selected folder.")
+            return
+        self._enqueue(paths)
+
     def _update_item_status(self, iid: str, status: str):
-        if not self._queue_tree.exists(iid):
+        if iid is None or not self._queue_tree.exists(iid):
             return
         self._queue_tree.set(iid, "status", status)
-        if status == "Done":
-            tag = "ok"
-        elif status.startswith("Done ("):
+        if status.startswith("Done"):
             tag = "ok"
         elif status == "Failed":
             tag = "error"
@@ -1446,66 +1954,120 @@ class FlacConverterApp(_TkBase):
             tag = ""
         self._queue_tree.item(iid, tags=(tag,) if tag else ())
 
-    def _log(self, level: str, text: str):
-        ts = datetime.now().strftime("%H:%M:%S")
-        entry = f"[{ts}] {text}\n"
-        tag = level if level in ("OK", "WARN", "ERROR") else "INFO"
-
+    # ------------------------------------------------------------------
+    # Log
+    # ------------------------------------------------------------------
+    def _clear_log(self):
+        self._log_history.clear()
+        self._log_line_count = 0
         self._log_text.configure(state="normal")
-        self._log_text.insert("end", entry, tag)
+        self._log_text.delete("1.0", "end")
+        self._log_text.configure(state="disabled")
+
+    def _log(self, level: str, text: str):
+        self._log_batch([(level, text)])
+
+    def _log_batch(self, entries: list):
+        ts = datetime.now().strftime("%H:%M:%S")
+        self._log_text.configure(state="normal")
+        for level, text in entries:
+            line = f"[{ts}] {text}\n"
+            self._log_history.append(line)
+            tag = level if level in ("OK", "WARN", "ERROR") else "INFO"
+            self._log_text.insert("end", line, tag)
+        self._log_line_count += len(entries)
+
+        # Keep the widget bounded; the full run stays in _log_history for export.
+        if self._log_line_count > LOG_MAX_LINES:
+            excess = self._log_line_count - LOG_MAX_LINES
+            self._log_text.delete("1.0", f"{excess + 1}.0")
+            self._log_line_count = LOG_MAX_LINES
+
         self._log_text.see("end")
         self._log_text.configure(state="disabled")
 
+    def _save_log(self):
+        path = filedialog.asksaveasfilename(
+            title="Save log", defaultextension=".txt",
+            initialfile=f"flac2m4a-{datetime.now():%Y%m%d-%H%M%S}.log",
+            filetypes=[("Log file", "*.log *.txt"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.writelines(self._log_history)
+        except OSError as e:
+            messagebox.showerror("Could not save log", str(e))
+            return
+        self._log("INFO", f"Log written to {path}")
+
+    # ------------------------------------------------------------------
     def _on_done(self, msg: dict):
         self._converting = False
         self._convert_btn.configure(state="normal")
         self._cancel_btn.configure(state="disabled")
         self._set_inputs_enabled(True)
-        self._current_label.configure(text="Batch complete." if not msg["cancelled"] else "Cancelled.")
-
+        self._current_label.configure(
+            text="Cancelled." if msg["cancelled"] else "Batch complete.")
         if not msg["cancelled"]:
             self._progress_var.set(100)
             self._pct_label.configure(text="100%")
+        self._write_summary(msg)
 
-        self._write_summary(
-            msg["total"],
-            msg["successes"],
-            msg["failures"],
-            msg["elapsed"],
-            msg["cancelled"],
-            msg.get("hwaccel", "none"),
-        )
+    def _write_summary(self, msg: dict):
+        total = msg["total"]
+        successes = msg["successes"]
+        skipped = msg.get("skipped", 0)
+        failures = msg["failures"]
+        mins, secs = divmod(int(msg["elapsed"]), 60)
+        status = "CANCELLED" if msg["cancelled"] else "COMPLETE"
 
-    def _write_summary(self, total, successes, failures, elapsed, cancelled, hwaccel):
-        mins, secs = divmod(int(elapsed), 60)
-        status = "CANCELLED" if cancelled else "COMPLETE"
-
+        parts = [
+            "\n",
+            "─" * 62 + "\n",
+            f"  BATCH {status}\n",
+        ]
         self._log_text.configure(state="normal")
-
-        self._log_text.insert("end", "\n", "SUMMARY_INFO")
-        self._log_text.insert("end", "─" * 60 + "\n", "SUMMARY_HDR")
-        self._log_text.insert("end", f"  BATCH {status}\n", "SUMMARY_HDR")
-        self._log_text.insert("end", f"  Total processed : {total}\n", "SUMMARY_INFO")
+        self._log_text.insert("end", parts[0], "SUMMARY_INFO")
+        self._log_text.insert("end", parts[1], "SUMMARY_HDR")
+        self._log_text.insert("end", parts[2], "SUMMARY_HDR")
+        self._log_text.insert("end", f"  Total planned   : {total}\n", "SUMMARY_INFO")
         self._log_text.insert("end", f"  Succeeded       : {successes}\n", "SUMMARY_OK")
-
-        fail_tag = "SUMMARY_FAIL" if failures else "SUMMARY_INFO"
-        self._log_text.insert("end", f"  Failed          : {len(failures)}\n", fail_tag)
-        self._log_text.insert("end", f"  Elapsed         : {mins}m {secs:02d}s\n", "SUMMARY_INFO")
-        self._log_text.insert("end", f"  Hardware accel  : {hwaccel}\n", "SUMMARY_INFO")
+        if skipped:
+            self._log_text.insert("end", f"  Skipped         : {skipped}\n", "SUMMARY_INFO")
+        self._log_text.insert("end", f"  Failed          : {len(failures)}\n",
+                              "SUMMARY_FAIL" if failures else "SUMMARY_INFO")
+        self._log_text.insert("end", f"  Elapsed         : {mins}m {secs:02d}s\n",
+                              "SUMMARY_INFO")
+        self._log_text.insert("end", f"  Encoder         : {msg.get('hwaccel', 'CPU')}\n",
+                              "SUMMARY_INFO")
 
         if failures:
+            shown = failures[:200]
             self._log_text.insert("end", "\n  Failed files:\n", "SUMMARY_FAIL")
-            for path_str, reason in failures:
-                self._log_text.insert("end", f"    • {path_str}\n", "SUMMARY_FAIL")
+            for label, reason in shown:
+                self._log_text.insert("end", f"    • {label}\n", "SUMMARY_FAIL")
                 self._log_text.insert("end", f"      ↳ {reason}\n", "SUMMARY_FAIL")
-
-        self._log_text.insert("end", "─" * 60 + "\n", "SUMMARY_HDR")
+            if len(failures) > len(shown):
+                self._log_text.insert(
+                    "end",
+                    f"    … and {len(failures) - len(shown)} more "
+                    f"(use “Save Log…” for the full list)\n", "SUMMARY_FAIL")
+        self._log_text.insert("end", "─" * 62 + "\n", "SUMMARY_HDR")
         self._log_text.see("end")
         self._log_text.configure(state="disabled")
 
+        # Mirror the summary into the exportable history.
+        self._log_history.append(f"\nBATCH {status}\n")
+        self._log_history.append(
+            f"  planned={total} ok={successes} skipped={skipped} "
+            f"failed={len(failures)} elapsed={mins}m{secs:02d}s\n")
+        for label, reason in failures:
+            self._log_history.append(f"  FAILED  {label}\n          {reason}\n")
+
 
 # =============================================================================
-# SECTION 9: Entry point
+# SECTION 12: Entry point
 # =============================================================================
 
 def main():
