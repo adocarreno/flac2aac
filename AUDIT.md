@@ -629,13 +629,41 @@ which is what made the change safe to do at all.
 Missing `libmp3lame` is detected at startup and reported rather than failing
 per file.
 
-### 10.3 ⚠️ "16-bit" is again not expressible
+### 10.3 ✅ 16-bit encoder input, now enforced and measured
 
-Same finding as 9.3, for the same reason: MP3 is a perceptual codec with no bit
-depth in the bitstream. `-sample_fmt s16p` constrains what LAME is *fed*, not a
-property of the finished file. The 44.1 kHz half of the requirement is real and
-enforced; the 16-bit half is honoured as far as the format permits. Recorded so
-the setting is not later mistaken for something it is not.
+Sections 4.4 and 9.3 treated bit depth as inapplicable to a lossy codec and
+stopped there. That was half an answer. The bitstream indeed has no bit depth —
+but the PCM format handed to the encoder does, it is observable, and **it was
+not 16-bit by default**.
+
+Measured with `-v verbose`, reading the format ffmpeg feeds the encoder from a
+24-bit source:
+
+| Encoder | Fed by default | After this change |
+|---|---|---|
+| `libmp3lame` | `s32p` (24-bit) | **`s16p`** |
+| `aac_at` | `s16` | `s16` (now explicit) |
+| `libfdk_aac` | `s16` | `s16` (now explicit) |
+| `aac` (native) | `fltp` | `fltp` — cannot be changed |
+
+The MP3 front end was therefore handing LAME 24-bit samples in the very case the
+requirement was about. `-sample_fmt` moved from the output profile to
+`EncoderConfig`, where it belongs: bit depth is a property of the encoder, not
+the container. The two preferred AAC encoders accept only `s16` regardless, and
+now say so explicitly; output was verified byte-identical before and after.
+
+ffmpeg's native `aac` encoder supports `fltp` only and aborts on
+`-sample_fmt s16` ("Specified sample format s16p is not supported by the aac
+encoder"), so that one path stays float and is reported as a `WARN` in the log
+at startup instead of silently differing from what was asked.
+
+`tests/test_bit_depth.py` runs ffmpeg and parses what the encoder was actually
+fed, rather than asserting the flag was present — including a test that fails if
+ffmpeg ever starts defaulting to 16-bit, which would make the flag redundant.
+
+**The lesson, again:** "the format cannot express X" was true but incomplete, and
+stopping at the true half hid a real defect one layer down. The user pressing on
+the point was right.
 
 ### 10.4 Verified
 
@@ -651,7 +679,7 @@ title sanitised. 102 tests pass.
 
 ```
 $ python3 -m unittest discover -s tests
-Ran 102 tests in 6.6s
+Ran 111 tests in 7.2s
 OK (skipped=1)          # skip = webp cover test, no libwebp in this ffmpeg build
 ```
 
@@ -668,3 +696,4 @@ OK (skipped=1)          # skip = webp cover test, no libwebp in this ffmpeg buil
 | CUE output location | 21 tracks from 2 real albums, all directly in the album folder |
 | Rate folding | 96k source -> 48k output, 176.4k -> 44.1k, 44.1k -> 44.1k |
 | MP3 front end | 24/96 + cp1252 CUE -> 3 MP3s at 44.1 kHz, art and tags intact |
+| Encoder input depth | libmp3lame fed s16p; aac_at/libfdk_aac s16; native aac fltp (cannot pin) |

@@ -72,13 +72,16 @@ class TestMp3Profile(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-id3v2_version") + 1], "3")
 
     def test_sixteen_bit_input_is_forced(self):
-        cmd = self._cmd()
+        cfg = app.EncoderConfig()
+        app._detect_mp3_encoder(cfg, "libmp3lame")
+        self.assertEqual(cfg.sample_fmt, "s16p")
+        cmd = app.build_ffmpeg_cmd(Path("/in.flac"), Path("/out.mp3"), {}, cfg,
+                                   profile=app.MP3_PROFILE)
         self.assertEqual(cmd[cmd.index("-sample_fmt") + 1], "s16p")
 
-    def test_m4a_profile_sets_no_sample_fmt(self):
+    def test_m4a_profile_still_sets_faststart(self):
         cmd = app.build_ffmpeg_cmd(Path("/in.flac"), Path("/out.m4a"), {},
                                    self.cfg, profile=app.M4A_PROFILE)
-        self.assertNotIn("-sample_fmt", cmd)
         self.assertIn("+faststart", cmd)
 
     def test_cover_is_labelled_for_id3(self):

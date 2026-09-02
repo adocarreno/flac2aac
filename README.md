@@ -162,16 +162,45 @@ such as 32 kHz is resampled upward.
 
 ### Bit depth
 
-The output has none to set. AAC is a perceptual codec: the bitstream stores
-quantized frequency coefficients, not PCM samples, so there is no 16-bit or
-24-bit AAC. The encoders reflect this — `aac_at` accepts `s16`/`u8` and
-`libfdk_aac` accepts `s16` only, and ffmpeg converts on the way in. A 24-bit
-FLAC therefore yields the same AAC stream whether or not its extra bits are
-preserved up to the encoder.
+Both apps pin the encoder input to **16-bit** wherever the encoder allows it.
 
-If you need bit depth carried through to an `.m4a`, the codec for that is ALAC
-(Apple Lossless), which stores 16- or 24-bit PCM losslessly. That is a different
-tool from this one: the files land near FLAC size rather than AAC size.
+First, what it is *not*: neither AAC nor MP3 stores a bit depth. Both are
+perceptual codecs whose frames hold quantized frequency coefficients rather than
+PCM samples, so there is no such thing as a 16-bit or 24-bit AAC or MP3 file,
+and nothing in either container records one. What *is* controllable, and what
+these apps control, is the PCM format handed to the encoder.
+
+That distinction matters because the default is not 16-bit. Measured on a 24-bit
+source, with `-v verbose` reporting the format ffmpeg feeds the encoder:
+
+| Encoder | Fed by default | With the app's flags |
+|---|---|---|
+| `libmp3lame` | `s32p` — 24-bit | **`s16p`** |
+| `aac_at` | `s16` | `s16` |
+| `libfdk_aac` | `s16` | `s16` |
+| `aac` (native) | `fltp` | `fltp` — see below |
+
+So MP3 needed an explicit `-sample_fmt s16p`; without it LAME is handed 24-bit
+samples. The two preferred AAC encoders accept nothing but 16-bit anyway, and
+the flag is now passed explicitly there too so the intent is visible rather than
+incidental — verified to produce byte-identical output.
+
+The exception is ffmpeg's **native `aac` encoder, which supports `fltp` and
+nothing else**; `-sample_fmt s16` makes it abort with "Specified sample format
+s16p is not supported by the aac encoder". Input therefore stays float on that
+path, and the app says so in the log at startup rather than silently doing
+something other than what you asked. This only applies when neither `aac_at`
+(macOS) nor `libfdk_aac` is available.
+
+Every conversion logs its encoder input at startup, for example:
+
+```
+[10:26:20] Encoder input: 16-bit input (enforced with -sample_fmt s16p)
+```
+
+If you need a bit depth carried through into the file itself, the codec for that
+is ALAC (Apple Lossless), which stores 16- or 24-bit PCM losslessly in an `.m4a`.
+That is a different tool from either of these: the files land near FLAC size.
 
 Each source file is probed exactly once, with a single `ffprobe` call that
 returns the sample rate, the duration and whether the file carries embedded
@@ -190,14 +219,8 @@ don't be alarmed by a low bitrate on synthetic input.) If your ffmpeg was built
 without `--enable-libmp3lame` the app says so on startup and refuses to convert.
 
 **Resolution is fixed at 16-bit / 44.1 kHz** for every source, regardless of what
-the FLAC contains. A 24/96 source and a 16/44.1 source both produce 44.1 kHz MP3.
-
-One caveat on the "16-bit" half, for the same reason it does not apply to AAC:
-**MP3 is a lossy perceptual codec and its bitstream has no bit depth.** There is
-no 16-bit or 24-bit MP3. What the profile does is pass `-sample_fmt s16p`, which
-feeds LAME 16-bit PCM rather than float — the closest thing to a bit-depth
-setting that exists here, and it constrains the encoder input, not a property of
-the finished file. The 44.1 kHz half is real and enforced.
+the FLAC contains. A 24/96 source and a 16/44.1 source both produce a 16-bit
+44.1 kHz MP3. See [Bit depth](#bit-depth) for exactly what "16-bit" controls.
 
 **Cover art** becomes an ID3v2.3 `APIC` frame, labelled `Album cover` /
 `Cover (front)` so players recognise it as front cover art. Discovery works

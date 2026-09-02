@@ -161,12 +161,12 @@ class OutputProfile:
     """
 
     __slots__ = ("key", "app_name", "extension", "muxer", "container_flags",
-                 "cover_metadata_flags", "encoder_sample_fmt", "detect_encoder",
-                 "target_rate", "rate_note")
+                 "cover_metadata_flags", "detect_encoder", "target_rate",
+                 "rate_note")
 
     def __init__(self, key, app_name, extension, muxer, container_flags,
                  detect_encoder, target_rate, rate_note,
-                 cover_metadata_flags=(), encoder_sample_fmt=None):
+                 cover_metadata_flags=()):
         self.key = key
         self.app_name = app_name
         self.extension = extension            # ".m4a" / ".mp3"
@@ -176,7 +176,6 @@ class OutputProfile:
         self.target_rate = target_rate        # Optional[int] -> int
         self.rate_note = rate_note
         self.cover_metadata_flags = list(cover_metadata_flags)
-        self.encoder_sample_fmt = encoder_sample_fmt
 
 
 class EncoderConfig:
@@ -187,6 +186,11 @@ class EncoderConfig:
         self.ffprobe_available: bool = False
         self.encoder: str = "aac"
         self.encoder_flags: list = []
+        # PCM format handed to the encoder. "s16"/"s16p" pins the input to
+        # 16 bits; None means the encoder accepts only float and cannot be
+        # constrained (ffmpeg errors on -sample_fmt it does not support).
+        self.sample_fmt: Optional[str] = None
+        self.bit_depth_note: str = ""
         self.hwaccel_flags: list = []
         self.hwaccel_label: str = "none"
         self.status_label: str = "ffmpeg not found"
@@ -228,6 +232,8 @@ def _detect_aac_encoder(cfg: EncoderConfig, encoders_output: str):
         # is kept so existing libraries stay consistent.
         cfg.encoder = "aac_at"
         cfg.encoder_flags = ["-c:a", "aac_at", "-q:a", "2"]
+        cfg.sample_fmt = "s16"
+        cfg.bit_depth_note = "16-bit input (aac_at accepts s16/u8 only)"
         cfg.hwaccel_label = "AudioToolbox (hardware-assisted encode)"
         cfg.status_label = "Encoder: aac_at (macOS AudioToolbox, hardware-assisted)"
         return
@@ -240,10 +246,17 @@ def _detect_aac_encoder(cfg: EncoderConfig, encoders_output: str):
             "-afterburner", "1",
             "-cutoff", "20000",
         ]
+        cfg.sample_fmt = "s16"
+        cfg.bit_depth_note = "16-bit input (libfdk_aac accepts s16 only)"
         cfg.status_label = "Encoder: libfdk_aac (preferred)"
     else:
         cfg.encoder = "aac"
         cfg.encoder_flags = ["-c:a", "aac", "-q:a", "2"]
+        # The native encoder supports fltp and nothing else; asking for
+        # -sample_fmt s16 makes ffmpeg abort, so input stays float here.
+        cfg.sample_fmt = None
+        cfg.bit_depth_note = ("float input — the native aac encoder supports "
+                              "fltp only and cannot be pinned to 16-bit")
         cfg.status_label = (
             "Encoder: aac (fallback — install ffmpeg with fdk support for better quality)"
         )
@@ -265,6 +278,9 @@ def _detect_mp3_encoder(cfg: EncoderConfig, encoders_output: str):
     # LAME VBR quality 0 is the highest VBR preset (~245 kbps average), the
     # usual choice when the source is lossless.
     cfg.encoder_flags = ["-c:a", "libmp3lame", "-q:a", "0"]
+    # Without this ffmpeg hands LAME s32p for a 24-bit source; measured.
+    cfg.sample_fmt = "s16p"
+    cfg.bit_depth_note = "16-bit input (enforced with -sample_fmt s16p)"
     cfg.hwaccel_label = "CPU"
     cfg.status_label = "Encoder: libmp3lame (LAME VBR V0, ~245 kbps)"
 
@@ -1081,8 +1097,8 @@ def build_ffmpeg_cmd(
 
     cmd += encoder_cfg.encoder_flags
     cmd += ["-ar", str(sample_rate)]
-    if profile.encoder_sample_fmt:
-        cmd += ["-sample_fmt", profile.encoder_sample_fmt]
+    if encoder_cfg.sample_fmt:
+        cmd += ["-sample_fmt", encoder_cfg.sample_fmt]
 
     # Preserve source metadata, then strip loudness tags and apply overrides.
     cmd += ["-map_metadata", "0"]
@@ -1511,6 +1527,10 @@ class FlacConverterApp(_TkBase):
                 "detection are disabled; output will default to 44.1 kHz."))
         if encoder_cfg.ffmpeg_available:
             self.after(300, lambda: self._log("INFO", self.profile.rate_note))
+            if encoder_cfg.bit_depth_note:
+                level = "WARN" if encoder_cfg.sample_fmt is None else "INFO"
+                self.after(310, lambda: self._log(
+                    level, f"Encoder input: {encoder_cfg.bit_depth_note}"))
 
     # ------------------------------------------------------------------
     def _build_styles(self):
@@ -2255,7 +2275,6 @@ MP3_PROFILE = OutputProfile(
                           "-metadata:s:v", "comment=Cover (front)"],
     detect_encoder=_detect_mp3_encoder,
     target_rate=fixed_44100_rate,
-    encoder_sample_fmt="s16p",
     rate_note="Output is fixed at 16-bit/44.1 kHz for every source.",
 )
 
