@@ -595,11 +595,63 @@ encoder fallback.
 
 ---
 
+## 10. Second front end: flac2mp3
+
+A second app was requested — same workflow, MP3 output, fixed 16/44.1.
+
+### 10.1 Shared engine rather than a copy
+
+Duplicating 2 100 lines would have meant fixing every future bug twice, and the
+bugs found in this audit were subtle enough that a divergent copy would quietly
+rot. Instead the module was renamed `flacconvert.py` and given an
+`OutputProfile` describing everything that differs:
+
+```python
+OutputProfile(key, app_name, extension, muxer, container_flags,
+              detect_encoder, target_rate, rate_note,
+              cover_metadata_flags, encoder_sample_fmt)
+```
+
+`flac2m4a.py` and `flac2mp3.py` are now four-line entry points selecting a
+profile. The 86 existing tests passed unchanged against the refactored engine,
+which is what made the change safe to do at all.
+
+### 10.2 MP3 profile
+
+| Aspect | Value |
+|---|---|
+| Encoder | `libmp3lame -q:a 0` (LAME VBR V0, ~245 kbps) |
+| Sample rate | fixed 44 100 Hz for every source |
+| Encoder input | `-sample_fmt s16p` |
+| Container | `-f mp3 -id3v2_version 3 -write_id3v1 1` |
+| Cover art | ID3 `APIC`, labelled `Album cover` / `Cover (front)` |
+
+Missing `libmp3lame` is detected at startup and reported rather than failing
+per file.
+
+### 10.3 ⚠️ "16-bit" is again not expressible
+
+Same finding as 9.3, for the same reason: MP3 is a perceptual codec with no bit
+depth in the bitstream. `-sample_fmt s16p` constrains what LAME is *fed*, not a
+property of the finished file. The 44.1 kHz half of the requirement is real and
+enforced; the 16-bit half is honoured as far as the format permits. Recorded so
+the setting is not later mistaken for something it is not.
+
+### 10.4 Verified
+
+An album fixture reproducing the awkward real-world case — Windows-1252 CUE with
+CRLF and an even byte length, curly apostrophes, an unpadded `INDEX 1`, a folder
+JPEG, and a 24/96 source — split into three MP3s at 44.1 kHz, each with an
+embedded cover, correct `n/total`, album, artist and date, and the `/` in a track
+title sanitised. 102 tests pass.
+
+---
+
 ## Verification summary
 
 ```
 $ python3 -m unittest discover -s tests
-Ran 86 tests in 5.0s
+Ran 102 tests in 6.6s
 OK (skipped=1)          # skip = webp cover test, no libwebp in this ffmpeg build
 ```
 
@@ -615,3 +667,4 @@ OK (skipped=1)          # skip = webp cover test, no libwebp in this ffmpeg buil
 | CUE sheet encodings | utf-8, utf-8-sig, cp1252, utf-16, utf-16-le/be, utf-32 all round-trip |
 | CUE output location | 21 tracks from 2 real albums, all directly in the album folder |
 | Rate folding | 96k source -> 48k output, 176.4k -> 44.1k, 44.1k -> 44.1k |
+| MP3 front end | 24/96 + cp1252 CUE -> 3 MP3s at 44.1 kHz, art and tags intact |

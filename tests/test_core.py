@@ -1,4 +1,4 @@
-"""Unit tests for the pure logic in flac2m4a.py.
+"""Unit tests for the pure logic in flacconvert.py (shared by both front ends).
 
 Run with:  python3 -m unittest discover -s tests -v
 These tests do not require ffmpeg; the end-to-end conversion tests live in
@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import flac2m4a as app  # noqa: E402
+import flacconvert as app  # noqa: E402
 
 
 class TestCueParser(unittest.TestCase):

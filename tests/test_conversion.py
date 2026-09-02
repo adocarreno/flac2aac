@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import flac2m4a as app  # noqa: E402
+import flacconvert as app  # noqa: E402
 
 HAVE_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
 
@@ -60,7 +60,8 @@ def cover_streams(info: dict) -> list:
 
 def run_batch(items, dest, **opt_kw):
     """Drive conversion_worker synchronously and return the 'done' message."""
-    cfg = app.detect_ffmpeg_capabilities()
+    profile = opt_kw.get("profile") or app.M4A_PROFILE
+    cfg = app.detect_ffmpeg_capabilities(profile)
     opts = app.ConvertOptions(**opt_kw)
     q = queue.Queue(maxsize=app.MSG_QUEUE_MAXSIZE)
     cancel = threading.Event()

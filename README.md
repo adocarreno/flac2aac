@@ -1,6 +1,32 @@
-# flac2m4a
+# flac2m4a / flac2mp3
 
-A cross-platform desktop GUI application that converts FLAC audio files to M4A/AAC format, with CUE sheet splitting, cover-art embedding, a live conversion queue, drag-and-drop input, sample-rate–aware output, and parallel encoding.
+Two cross-platform desktop GUI applications that convert FLAC audio to **M4A/AAC**
+or **MP3**, with CUE sheet splitting, cover-art embedding, a live conversion
+queue, drag-and-drop input, a mirrored output tree, and parallel encoding.
+
+```bash
+python3 flac2m4a.py     # FLAC -> M4A/AAC
+python3 flac2mp3.py     # FLAC -> MP3
+```
+
+Both are front ends over one shared engine:
+
+| File | Role |
+|------|------|
+| `flacconvert.py` | The engine — queue, CUE handling, cover art, encoding, GUI. Not run directly. |
+| `flac2m4a.py` | Entry point selecting the M4A/AAC output profile. |
+| `flac2mp3.py` | Entry point selecting the MP3 output profile. |
+
+Only the *output profile* differs: file extension, container, encoder, sample-rate
+policy and how cover art is attached. Everything else is the same code, so a fix
+in one reaches both.
+
+| | flac2m4a | flac2mp3 |
+|---|---|---|
+| Encoder | `aac_at` / `libfdk_aac` / `aac` | `libmp3lame` at VBR **V0** (~245 kbps) |
+| Sample rate | follows the source family (see below) | **always 44.1 kHz** |
+| Cover art | MP4 cover atom | ID3v2.3 `APIC` frame |
+| Container extras | `+faststart` | ID3v2.3 + ID3v1 tags |
 
 ---
 
@@ -57,8 +83,9 @@ sudo apt install ffmpeg
 The script runs with the standard library alone. Drag-and-drop support is provided by the optional **`tkinterdnd2`** package; if it is not installed the rest of the app still works and you can use the **Add Files** / **Add Folders** buttons instead.
 
 ```bash
-# Clone or download the script, then run:
-python flac2m4a.py
+# Clone or download, then run whichever converter you want:
+python3 flac2m4a.py      # M4A / AAC
+python3 flac2mp3.py      # MP3
 
 # Optional — enable drag-and-drop of files and folders onto the window:
 pip install tkinterdnd2
@@ -112,7 +139,7 @@ written as `Song_ (2).m4a` rather than silently overwriting the first.
 
 ---
 
-## Output sample rate
+## Output sample rate (flac2m4a)
 
 The output sample rate is chosen per file from the source FLAC's rate (probed with `ffprobe`):
 
@@ -150,6 +177,39 @@ Each source file is probed exactly once, with a single `ffprobe` call that
 returns the sample rate, the duration and whether the file carries embedded
 cover art. `ffprobe` ships with `ffmpeg`, so no extra install is needed; if it is
 missing the app warns and falls back to 44.1 kHz output.
+
+---
+
+## MP3 output (flac2mp3)
+
+`flac2mp3.py` is the same application with a different output profile.
+
+**Encoder.** `libmp3lame` at `-q:a 0` — LAME's highest VBR preset, averaging
+roughly 245 kbps on real music. (A pure test tone compresses far below that;
+don't be alarmed by a low bitrate on synthetic input.) If your ffmpeg was built
+without `--enable-libmp3lame` the app says so on startup and refuses to convert.
+
+**Resolution is fixed at 16-bit / 44.1 kHz** for every source, regardless of what
+the FLAC contains. A 24/96 source and a 16/44.1 source both produce 44.1 kHz MP3.
+
+One caveat on the "16-bit" half, for the same reason it does not apply to AAC:
+**MP3 is a lossy perceptual codec and its bitstream has no bit depth.** There is
+no 16-bit or 24-bit MP3. What the profile does is pass `-sample_fmt s16p`, which
+feeds LAME 16-bit PCM rather than float — the closest thing to a bit-depth
+setting that exists here, and it constrains the encoder input, not a property of
+the finished file. The 44.1 kHz half is real and enforced.
+
+**Cover art** becomes an ID3v2.3 `APIC` frame, labelled `Album cover` /
+`Cover (front)` so players recognise it as front cover art. Discovery works
+exactly as for M4A — embedded picture or folder image, same precedence dropdown.
+JPEG and PNG are copied; other formats are re-encoded to JPEG.
+
+**Tags** are written as ID3v2.3 (widest player support) plus an ID3v1 tag for
+very old software. Track numbers are written as `n/total`.
+
+Everything else — the queue, CUE splitting, the mirrored output tree, parallel
+encoding, cancellation, output verification, the log — behaves identically to
+the M4A app and is documented in the sections above.
 
 ---
 
@@ -283,10 +343,12 @@ The app uses only stdlib modules (`tkinter`, `subprocess`, `threading`, `queue`,
 python3 -m unittest discover -s tests -v
 ```
 
-`tests/test_flac2m4a.py` covers the pure logic (CUE parsing, path planning,
-filename sanitizing, cover-art resolution, command construction) and needs no
-external tools. `tests/test_conversion.py` runs real conversions end to end and
-is skipped automatically when ffmpeg or ffprobe is not on `PATH`.
+`tests/test_core.py` covers the pure logic (CUE parsing, path planning, filename
+sanitizing, cover-art resolution, command construction) and needs no external
+tools. `tests/test_conversion.py` runs real M4A conversions end to end, and
+`tests/test_mp3_profile.py` covers the MP3 profile and its own end-to-end runs.
+The end-to-end tests skip themselves automatically when ffmpeg, ffprobe or
+libmp3lame is unavailable.
 
 ---
 
