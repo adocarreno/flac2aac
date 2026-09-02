@@ -1,32 +1,34 @@
-# flac2m4a / flac2mp3
+# flac2m4a
 
-Two cross-platform desktop GUI applications that convert FLAC audio to **M4A/AAC**
-or **MP3**, with CUE sheet splitting, cover-art embedding, a live conversion
-queue, drag-and-drop input, a mirrored output tree, and parallel encoding.
+A cross-platform desktop GUI application that converts FLAC audio to **M4A/AAC**,
+with CUE sheet splitting, cover-art embedding, a live conversion queue,
+drag-and-drop input, a mirrored output tree, and parallel encoding.
 
 ```bash
-python3 flac2m4a.py     # FLAC -> M4A/AAC
-python3 flac2mp3.py     # FLAC -> MP3
+python3 flac2m4a.py
 ```
-
-Both are front ends over one shared engine:
 
 | File | Role |
 |------|------|
 | `flacconvert.py` | The engine — queue, CUE handling, cover art, encoding, GUI. Not run directly. |
 | `flac2m4a.py` | Entry point selecting the M4A/AAC output profile. |
-| `flac2mp3.py` | Entry point selecting the MP3 output profile. |
 
-Only the *output profile* differs: file extension, container, encoder, sample-rate
-policy and how cover art is attached. Everything else is the same code, so a fix
-in one reaches both.
+### MP3 output
 
-| | flac2m4a | flac2mp3 |
-|---|---|---|
-| Encoder | `aac_at` / `libfdk_aac` / `aac` | `libmp3lame` at VBR **V0** (~245 kbps) |
-| Sample rate | follows the source family (see below) | **always 44.1 kHz** |
-| Cover art | MP4 cover atom | ID3v2.3 `APIC` frame |
-| Container extras | `+faststart` | ID3v2.3 + ID3v1 tags |
+The MP3 converter lives in its own repository:
+**[adocarreno/flac2mp3](https://github.com/adocarreno/flac2mp3)**. It is the same
+application with a different output profile — `libmp3lame` at VBR V0, fixed
+16-bit/44.1 kHz output, and cover art as an ID3v2 `APIC` frame.
+
+`flacconvert.py` is kept **byte-identical** between the two repositories so they
+can be synced with a plain file copy:
+
+```bash
+cmp flacconvert.py ../flac2mp3/flacconvert.py     # should be silent
+```
+
+It therefore still carries the MP3 output profile, which this app does not use.
+**If you fix a bug in the engine, copy the file to the other repo.**
 
 ---
 
@@ -83,9 +85,8 @@ sudo apt install ffmpeg
 The script runs with the standard library alone. Drag-and-drop support is provided by the optional **`tkinterdnd2`** package; if it is not installed the rest of the app still works and you can use the **Add Files** / **Add Folders** buttons instead.
 
 ```bash
-# Clone or download, then run whichever converter you want:
-python3 flac2m4a.py      # M4A / AAC
-python3 flac2mp3.py      # MP3
+# Clone or download, then run:
+python3 flac2m4a.py
 
 # Optional — enable drag-and-drop of files and folders onto the window:
 pip install tkinterdnd2
@@ -209,30 +210,10 @@ missing the app warns and falls back to 44.1 kHz output.
 
 ---
 
-## MP3 output (flac2mp3)
+## MP3 output (moved)
 
-`flac2mp3.py` is the same application with a different output profile.
-
-**Encoder.** `libmp3lame` at `-q:a 0` — LAME's highest VBR preset, averaging
-roughly 245 kbps on real music. (A pure test tone compresses far below that;
-don't be alarmed by a low bitrate on synthetic input.) If your ffmpeg was built
-without `--enable-libmp3lame` the app says so on startup and refuses to convert.
-
-**Resolution is fixed at 16-bit / 44.1 kHz** for every source, regardless of what
-the FLAC contains. A 24/96 source and a 16/44.1 source both produce a 16-bit
-44.1 kHz MP3. See [Bit depth](#bit-depth) for exactly what "16-bit" controls.
-
-**Cover art** becomes an ID3v2.3 `APIC` frame, labelled `Album cover` /
-`Cover (front)` so players recognise it as front cover art. Discovery works
-exactly as for M4A — embedded picture or folder image, same precedence dropdown.
-JPEG and PNG are copied; other formats are re-encoded to JPEG.
-
-**Tags** are written as ID3v2.3 (widest player support) plus an ID3v1 tag for
-very old software. Track numbers are written as `n/total`.
-
-Everything else — the queue, CUE splitting, the mirrored output tree, parallel
-encoding, cancellation, output verification, the log — behaves identically to
-the M4A app and is documented in the sections above.
+`flac2mp3` now lives at **[adocarreno/flac2mp3](https://github.com/adocarreno/flac2mp3)**.
+See the note at the top of this file for how the shared engine is kept in sync.
 
 ---
 
@@ -368,10 +349,10 @@ python3 -m unittest discover -s tests -v
 
 `tests/test_core.py` covers the pure logic (CUE parsing, path planning, filename
 sanitizing, cover-art resolution, command construction) and needs no external
-tools. `tests/test_conversion.py` runs real M4A conversions end to end, and
-`tests/test_mp3_profile.py` covers the MP3 profile and its own end-to-end runs.
-The end-to-end tests skip themselves automatically when ffmpeg, ffprobe or
-libmp3lame is unavailable.
+tools. `tests/test_conversion.py` runs real conversions end to end, and
+`tests/test_bit_depth.py` runs ffmpeg and parses what the encoder was actually
+fed. The end-to-end tests skip themselves automatically when ffmpeg or ffprobe
+is unavailable.
 
 ---
 

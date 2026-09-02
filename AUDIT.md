@@ -595,7 +595,13 @@ encoder fallback.
 
 ---
 
-## 10. Second front end: flac2mp3
+## 10. Second front end: flac2mp3 (now a separate repository)
+
+> `flac2mp3` was subsequently split out to
+> [adocarreno/flac2mp3](https://github.com/adocarreno/flac2mp3). `flacconvert.py`
+> is kept byte-identical between the two repositories, so an engine fix is
+> copied rather than re-derived. This section records how the split was made
+> possible.
 
 A second app was requested — same workflow, MP3 output, fixed 16/44.1.
 
@@ -679,7 +685,7 @@ title sanitised. 102 tests pass.
 
 ```
 $ python3 -m unittest discover -s tests
-Ran 111 tests in 7.2s
+Ran 95 tests in 5.6s (this repo; 111 including the MP3 front end)
 OK (skipped=1)          # skip = webp cover test, no libwebp in this ffmpeg build
 ```
 
